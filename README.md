@@ -64,10 +64,21 @@ instead of failing.
 
 ## Deploying for the pilot
 
-Any Linux VPS: install Node ≥ 22.5, clone, `npm run build`, run
-`node dist/server.js` under systemd/pm2, point the domain at it (Caddy or nginx
-for HTTPS). Back up the `data/` directory — it contains the entire database and
-all uploaded files.
+The app is a persistent Node server with an on-disk SQLite database, so it needs
+a host with a **persistent disk** — not a serverless platform (Vercel/Netlify
+wipe the filesystem on every deploy, which would erase the database and uploads).
+
+- **Render (recommended, most Vercel-like):** connect the GitHub repo as a
+  Blueprint — `render.yaml` in this repo configures the build, the persistent
+  disk at `/data`, and the env vars. Paste your `ANTHROPIC_API_KEY` in the
+  dashboard. Auto-deploys on every push.
+- **Railway / Fly.io / any Docker host:** use the included `Dockerfile` and
+  mount a volume at `/data`.
+- **Any Linux VPS:** install Node ≥ 22.5, clone, `npm run build`, run
+  `node dist/server.js` under systemd/pm2, put Caddy or nginx in front for HTTPS.
+
+Env keys are documented in `.env.example`. Back up the data directory — it
+contains the entire database and all uploaded files.
 
 ## Roadmap (from the build plan)
 

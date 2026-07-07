@@ -1,0 +1,21 @@
+# Render blueprint — connect the GitHub repo on render.com and this file
+# configures everything: build, start, persistent disk, env vars.
+services:
+  - type: web
+    name: bocco
+    runtime: node
+    plan: starter # persistent disks need a paid instance (~$7/mo)
+    buildCommand: npm install && npm run build
+    startCommand: node dist/server.js
+    healthCheckPath: /
+    disk:
+      name: bocco-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: BOCCO_DATA_DIR
+        value: /data
+      - key: ANTHROPIC_MODEL
+        value: claude-sonnet-5
+      - key: ANTHROPIC_API_KEY
+        sync: false # paste your key in the Render dashboard — never commit it
