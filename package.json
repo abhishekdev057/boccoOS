@@ -1,0 +1,19 @@
+{
+  "name": "bocco-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bocco — public website, Golden Pass portal, and the internal store operating system.",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "tsc && node --watch dist/server.js",
+    "seed": "tsc && node dist/seed.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0"
+  }
+}
