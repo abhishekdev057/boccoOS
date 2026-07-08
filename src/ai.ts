@@ -91,7 +91,7 @@ export async function budgetAnswer(question: string, context: string): Promise<s
 
 // ── OS-wide natural-language search (read-only SQL tool loop) ─────
 const SCHEMA_HINT = `
-Tables (SQLite): stores(id,name), users(id,name,email,role,store_id),
+Tables (Postgres): stores(id,name), users(id,name,email,role,store_id),
 menu_categories(id,name), menu_items(id,category_id,name,price_regular,price_large,active),
 recipes(id,menu_item_id,steps,prep_minutes), recipe_ingredients(recipe_id,name,qty,unit),
 sops(id,title,category,content), checklists(id,name,kind,items), checklist_runs(checklist_id,store_id,user_id,run_date,done_items),
@@ -109,13 +109,13 @@ Dates are TEXT 'YYYY-MM-DD' (ordered_at is 'YYYY-MM-DD HH:MM'). Amounts are INR.
 
 const FORBIDDEN = /\b(insert|update|delete|drop|alter|create|attach|pragma|replace|vacuum)\b/i;
 
-export function safeSelect(sql: string): { rows?: unknown[]; error?: string } {
+export async function safeSelect(sql: string): Promise<{ rows?: unknown[]; error?: string }> {
   const trimmed = sql.trim().replace(/;+\s*$/, "");
   if (!/^select|^with/i.test(trimmed) || FORBIDDEN.test(trimmed)) {
     return { error: "Only read-only SELECT queries are allowed." };
   }
   try {
-    const rows = all(trimmed).slice(0, 200);
+    const rows = (await all(trimmed)).slice(0, 200);
     return { rows };
   } catch (e) {
     return { error: String(e) };
@@ -151,17 +151,19 @@ export async function aiSearch(question: string): Promise<string> {
     const resp = await callClaude({ messages, tools, max_tokens: 1500 });
     if (resp.stop_reason !== "tool_use") return textOf(resp.content);
     messages.push({ role: "assistant", content: resp.content });
-    const results = resp.content
-      .filter((b) => b.type === "tool_use")
-      .map((b) => {
-        const sql = String((b.input as { sql?: string })?.sql ?? "");
-        const out = safeSelect(sql);
-        return {
-          type: "tool_result",
-          tool_use_id: b.id,
-          content: JSON.stringify(out.error ? { error: out.error } : out.rows).slice(0, 12000),
-        };
-      });
+    const results = await Promise.all(
+      resp.content
+        .filter((b) => b.type === "tool_use")
+        .map(async (b) => {
+          const sql = String((b.input as { sql?: string })?.sql ?? "");
+          const out = await safeSelect(sql);
+          return {
+            type: "tool_result",
+            tool_use_id: b.id,
+            content: JSON.stringify(out.error ? { error: out.error } : out.rows).slice(0, 12000),
+          };
+        }),
+    );
     messages.push({ role: "user", content: results });
   }
   return "I couldn't finish answering that — try a more specific question.";

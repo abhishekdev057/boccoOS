@@ -1,8 +1,6 @@
 /** Public website: home, menu, Golden Pass marketing + customer account area. */
-import type { IncomingMessage, ServerResponse } from "node:http";
-import { writeFileSync } from "node:fs";
 import path from "node:path";
-import { all, get, run, UPLOADS_DIR } from "./db.js";
+import { all, get, run, saveUpload } from "./db.js";
 import { audit, createSession, currentUser, destroySession, hashPassword, requireCustomer, verifyPassword } from "./auth.js";
 import { esc, h, money, publicLayout, raw, readForm, readMultipart, redirect, send, today } from "./util.js";
 import type { Route } from "./server.js";
@@ -32,21 +30,23 @@ function homePage(): string {
 </section>`;
 }
 
-function menuPage(): string {
-  const cats = all("SELECT * FROM menu_categories ORDER BY sort");
-  const sections = cats
-    .map((c) => {
-      const items = all("SELECT * FROM menu_items WHERE category_id = ? AND active = 1 ORDER BY id", Number(c.id));
-      const rows = items
-        .map(
-          (i) => h`<tr><td><strong>${i.name}</strong>${i.description ? raw(`<br><span class="muted">${esc(i.description)}</span>`) : ""}</td>
-          <td class="r money">${money(i.price_regular)}${i.price_large ? raw(` <span class="muted">/ ${esc(money(i.price_large))}</span>`) : ""}</td></tr>`,
-        )
-        .join("");
-      return h`<h2>${c.name}</h2><div class="tablewrap"><table><thead><tr><th>Item</th><th class="r">Regular${raw(" / Large")}</th></tr></thead><tbody>${raw(rows)}</tbody></table></div>`;
-    })
-    .join("");
-  const addons = all("SELECT * FROM addons ORDER BY group_name, id");
+async function menuPage(): Promise<string> {
+  const cats = await all("SELECT * FROM menu_categories ORDER BY sort");
+  const sections = (
+    await Promise.all(
+      cats.map(async (c) => {
+        const items = await all("SELECT * FROM menu_items WHERE category_id = ? AND active = 1 ORDER BY id", Number(c.id));
+        const rows = items
+          .map(
+            (i) => h`<tr><td><strong>${i.name}</strong>${i.description ? raw(`<br><span class="muted">${esc(i.description)}</span>`) : ""}</td>
+            <td class="r money">${money(i.price_regular)}${i.price_large ? raw(` <span class="muted">/ ${esc(money(i.price_large))}</span>`) : ""}</td></tr>`,
+          )
+          .join("");
+        return h`<h2>${c.name}</h2><div class="tablewrap"><table><thead><tr><th>Item</th><th class="r">Regular${raw(" / Large")}</th></tr></thead><tbody>${raw(rows)}</tbody></table></div>`;
+      }),
+    )
+  ).join("");
+  const addons = await all("SELECT * FROM addons ORDER BY group_name, id");
   const groups = [...new Set(addons.map((a) => String(a.group_name)))];
   const addonCards = groups
     .map((g) => {
@@ -61,8 +61,8 @@ function menuPage(): string {
   <h2>Add-ons</h2><div class="cards">${raw(addonCards)}</div></section>`;
 }
 
-function passPage(loggedIn: boolean): string {
-  const plans = all("SELECT * FROM pass_plans WHERE active = 1 ORDER BY price");
+async function passPage(loggedIn: boolean): Promise<string> {
+  const plans = await all("SELECT * FROM pass_plans WHERE active = 1 ORDER BY price");
   const planCards = plans
     .map(
       (p) => h`<div class="card" style="border-top:4px solid var(--amber)">
@@ -91,8 +91,8 @@ function passPage(loggedIn: boolean): string {
 }
 
 // ── Customer account ───────────────────────────────────────────────
-function accountPage(user: { id: number; name: string }): string {
-  const subs = all(
+async function accountPage(user: { id: number; name: string }): Promise<string> {
+  const subs = await all(
     `SELECT s.*, p.name AS plan_name, p.period, p.price FROM subscriptions s JOIN pass_plans p ON p.id = s.plan_id
      WHERE s.user_id = ? ORDER BY s.id DESC`,
     user.id,
@@ -142,21 +142,21 @@ const authForm = (mode: "login" | "signup", error = "") => h`
 // ── Routes ──────────────────────────────────────────────────────────
 export const publicRoutes: Route[] = [
   ["GET", /^\/$/, (_req, res) => send(res, 200, publicLayout("Fresh fruit, daily", homePage(), "/"))],
-  ["GET", /^\/menu$/, (_req, res) => send(res, 200, publicLayout("Menu", menuPage(), "/menu"))],
-  ["GET", /^\/golden-pass$/, (req, res) => {
-    const user = currentUser(req);
-    send(res, 200, publicLayout("Golden Pass", passPage(Boolean(user && user.role === "CUSTOMER")), "/golden-pass"));
+  ["GET", /^\/menu$/, async (_req, res) => send(res, 200, publicLayout("Menu", await menuPage(), "/menu"))],
+  ["GET", /^\/golden-pass$/, async (req, res) => {
+    const user = await currentUser(req);
+    send(res, 200, publicLayout("Golden Pass", await passPage(Boolean(user && user.role === "CUSTOMER")), "/golden-pass"));
   }],
 
-  ["GET", /^\/account$/, (req, res) => {
-    const user = currentUser(req);
+  ["GET", /^\/account$/, async (req, res) => {
+    const user = await currentUser(req);
     if (!user) return redirect(res, "/account/login");
     if (user.role !== "CUSTOMER") return redirect(res, "/os");
-    send(res, 200, publicLayout("My account", accountPage(user), "/account"));
+    send(res, 200, publicLayout("My account", await accountPage(user), "/account"));
   }],
   ["GET", /^\/account\/login$/, (_req, res) => send(res, 200, publicLayout("Sign in", authForm("login")))],
   ["GET", /^\/account\/signup$/, (_req, res) => send(res, 200, publicLayout("Sign up", authForm("signup")))],
-  ["GET", /^\/account\/logout$/, (req, res) => { destroySession(req, res); redirect(res, "/"); }],
+  ["GET", /^\/account\/logout$/, async (req, res) => { await destroySession(req, res); redirect(res, "/"); }],
 
   ["POST", /^\/account\/signup$/, async (req, res) => {
     const f = await readForm(req);
@@ -164,30 +164,30 @@ export const publicRoutes: Route[] = [
     const name = (f.get("name") ?? "").trim();
     const password = f.get("password") ?? "";
     if (!email || !name || password.length < 6) return send(res, 400, publicLayout("Sign up", authForm("signup", "Please fill all fields (password min 6 characters).")));
-    if (get("SELECT id FROM users WHERE email = ?", email)) return send(res, 409, publicLayout("Sign up", authForm("signup", "That email is already registered — try signing in.")));
-    run("INSERT INTO users (name, email, pass_hash, role, phone) VALUES (?, ?, ?, 'CUSTOMER', ?)", name, email, hashPassword(password), (f.get("phone") ?? "").trim());
-    const id = Number(get("SELECT id FROM users WHERE email = ?", email)!.id);
-    audit(id, "customer.signup", "users", email);
-    createSession(res, id);
+    if (await get("SELECT id FROM users WHERE email = ?", email)) return send(res, 409, publicLayout("Sign up", authForm("signup", "That email is already registered — try signing in.")));
+    const inserted = await get("INSERT INTO users (name, email, pass_hash, role, phone) VALUES (?, ?, ?, 'CUSTOMER', ?) RETURNING id", name, email, hashPassword(password), (f.get("phone") ?? "").trim());
+    const id = Number(inserted!.id);
+    await audit(id, "customer.signup", "users", email);
+    await createSession(res, id);
     redirect(res, "/golden-pass");
   }],
 
   ["POST", /^\/account\/login$/, async (req, res) => {
     const f = await readForm(req);
     const email = (f.get("email") ?? "").trim().toLowerCase();
-    const user = get("SELECT * FROM users WHERE email = ? AND active = 1", email);
+    const user = await get("SELECT * FROM users WHERE email = ? AND active = 1", email);
     if (!user || !verifyPassword(f.get("password") ?? "", String(user.pass_hash))) {
       return send(res, 401, publicLayout("Sign in", authForm("login", "Wrong email or password.")));
     }
-    createSession(res, Number(user.id));
-    audit(Number(user.id), "login", "users", "customer portal");
+    await createSession(res, Number(user.id));
+    await audit(Number(user.id), "login", "users", "customer portal");
     redirect(res, user.role === "CUSTOMER" ? "/account" : "/os");
   }],
 
-  ["GET", /^\/account\/subscribe$/, (req, res, _p, url) => {
-    const user = requireCustomer(req, res);
+  ["GET", /^\/account\/subscribe$/, async (req, res, _p, url) => {
+    const user = await requireCustomer(req, res);
     if (!user) return;
-    const plan = get("SELECT * FROM pass_plans WHERE id = ? AND active = 1", Number(url.searchParams.get("plan")));
+    const plan = await get("SELECT * FROM pass_plans WHERE id = ? AND active = 1", Number(url.searchParams.get("plan")));
     if (!plan) return redirect(res, "/golden-pass");
     const body = h`<section class="section" style="max-width:560px"><h1>Confirm your Golden Pass</h1>
       <div class="card"><h3>${plan.name}</h3><p class="money" style="font-size:24px;font-family:Poppins;color:var(--maroon)">${money(plan.price)} / ${plan.period === "weekly" ? "week" : "month"}</p>
@@ -199,25 +199,25 @@ export const publicRoutes: Route[] = [
   }],
 
   ["POST", /^\/account\/subscribe$/, async (req, res) => {
-    const user = requireCustomer(req, res);
+    const user = await requireCustomer(req, res);
     if (!user) return;
     const f = await readForm(req);
-    const plan = get("SELECT * FROM pass_plans WHERE id = ? AND active = 1", Number(f.get("plan_id")));
+    const plan = await get("SELECT * FROM pass_plans WHERE id = ? AND active = 1", Number(f.get("plan_id")));
     if (!plan) return redirect(res, "/golden-pass");
     const start = today();
     const days = plan.period === "weekly" ? 7 : 30;
     const end = new Date(Date.now() + days * 864e5).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
-    run("INSERT INTO subscriptions (user_id, plan_id, start_date, end_date) VALUES (?, ?, ?, ?)", user.id, Number(plan.id), start, end);
-    audit(user.id, "pass.subscribe", "subscriptions", `${plan.name} ${start}→${end}`);
+    await run("INSERT INTO subscriptions (user_id, plan_id, start_date, end_date) VALUES (?, ?, ?, ?)", user.id, Number(plan.id), start, end);
+    await audit(user.id, "pass.subscribe", "subscriptions", `${plan.name} ${start}→${end}`);
     redirect(res, "/account");
   }],
 
   ["POST", /^\/account\/preferences$/, async (req, res) => {
-    const user = requireCustomer(req, res);
+    const user = await requireCustomer(req, res);
     if (!user) return;
     const { fields, files } = await readMultipart(req);
     const subId = Number(fields.get("subscription_id"));
-    const sub = get("SELECT * FROM subscriptions WHERE id = ? AND user_id = ?", subId, user.id);
+    const sub = await get("SELECT * FROM subscriptions WHERE id = ? AND user_id = ?", subId, user.id);
     if (!sub) return redirect(res, "/account");
     const prefs = {
       likes: fields.get("likes") ?? "",
@@ -230,11 +230,11 @@ export const publicRoutes: Route[] = [
     const upload = files.find((x) => x.field === "report" && x.data.length > 0);
     if (upload) {
       const safe = `report-${subId}-${Date.now()}${path.extname(upload.filename).slice(0, 8) || ".bin"}`;
-      writeFileSync(path.join(UPLOADS_DIR, safe), upload.data);
+      await saveUpload(safe, upload.data, upload.contentType);
       reportFile = safe;
     }
-    run("UPDATE subscriptions SET preferences = ?, health_report_file = ? WHERE id = ?", JSON.stringify(prefs), reportFile, subId);
-    audit(user.id, "pass.preferences", "subscriptions", `sub #${subId}`);
+    await run("UPDATE subscriptions SET preferences = ?, health_report_file = ? WHERE id = ?", JSON.stringify(prefs), reportFile, subId);
+    await audit(user.id, "pass.preferences", "subscriptions", `sub #${subId}`);
     redirect(res, "/account");
   }],
 ];

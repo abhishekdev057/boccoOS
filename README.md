@@ -6,19 +6,27 @@ One web application, three faces:
 - **Golden Pass portal** — customers sign up, subscribe weekly/monthly, set preferences, upload health reports, and see their approved daily meal plan at `/account`.
 - **Bocco OS** at `/os` — the internal operating system: orders, inventory, accounts, menu & recipes, SOPs & checklists, staff, compliance, Golden Pass operations, CCTV, settings and audit log.
 
-## Zero-dependency by design
+## Nearly zero-dependency by design
 
-The runtime has **no npm dependencies**: Node 22's built-in HTTP server, built-in
-SQLite (`node:sqlite`), built-in `fetch` for the Claude API, and server-rendered
-HTML in the Bocco brand system (Poppins/Inter, `#8D263C` / `#FD5B57` / `#FEB03D`).
-It runs anywhere Node ≥ 22.5 is installed — a small VPS is enough for the pilot.
-(`@types/node` is the only dev dependency, for compilation.)
+The runtime has **one npm dependency** — `@neondatabase/serverless`, the HTTP
+driver for Neon Postgres (works great on serverless/edge, no TCP pooling to
+manage). Everything else is Node's built-in HTTP server, built-in `fetch` for
+the Claude API, and server-rendered HTML in the Bocco brand system
+(Poppins/Inter, `#8D263C` / `#FD5B57` / `#FEB03D`). Uploaded files (invoices,
+KYC docs, health reports) are stored as base64 blobs in Postgres too, so the
+whole app is stateless and deploys cleanly to serverless hosts like Vercel.
 
 ## Run it
 
+1. Create a free [Neon](https://neon.tech) Postgres project and copy its
+   connection string.
+2. `cp .env.example .env` and paste it into `DATABASE_URL` (add
+   `ANTHROPIC_API_KEY` too if you want AI features locally).
+3.
 ```bash
+npm install
 npm run build     # compile TypeScript (uses the repo's tsconfig)
-npm start         # http://localhost:3000 — seeds the database on first boot
+npm start         # http://localhost:3000 — creates tables & seeds data on first boot
 ```
 
 Seeded OS logins (**change these passwords in OS → Settings after first login**):
@@ -32,8 +40,8 @@ Environment variables:
 
 | Variable | Purpose |
 |----------|---------|
-| `PORT` | HTTP port (default 3000) |
-| `BOCCO_DATA_DIR` | Where the SQLite DB and uploads live (default `./data`) |
+| `DATABASE_URL` | Neon Postgres connection string — required |
+| `PORT` | HTTP port for local/VPS runs (default 3000; hosts set this automatically) |
 | `ANTHROPIC_API_KEY` | Enables all AI features (invoice reading, budget queries, AI search, meal plans, reorder advice) |
 | `ANTHROPIC_MODEL` | Claude model override (default `claude-sonnet-5`) |
 
@@ -62,23 +70,26 @@ instead of failing.
 - **STAFF** (2 seeded) — daily operations; no accounts, salaries, compliance or settings.
 - **CUSTOMER** — self-registered on the website; sees only their own subscription.
 
-## Deploying for the pilot
+## Deploying
 
-The app is a persistent Node server with an on-disk SQLite database, so it needs
-a host with a **persistent disk** — not a serverless platform (Vercel/Netlify
-wipe the filesystem on every deploy, which would erase the database and uploads).
+All state lives in Neon Postgres, so the app is fully stateless and deploys
+cleanly anywhere — including serverless.
 
-- **Render (recommended, most Vercel-like):** connect the GitHub repo as a
-  Blueprint — `render.yaml` in this repo configures the build, the persistent
-  disk at `/data`, and the env vars. Paste your `ANTHROPIC_API_KEY` in the
-  dashboard. Auto-deploys on every push.
-- **Railway / Fly.io / any Docker host:** use the included `Dockerfile` and
-  mount a volume at `/data`.
-- **Any Linux VPS:** install Node ≥ 22.5, clone, `npm run build`, run
+- **Vercel (recommended):** `vercel.json` routes every request to a single
+  serverless function (`api/index.ts`) that wraps the same router used
+  locally. Import the repo on vercel.com, set `DATABASE_URL` (and optionally
+  `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL`) in Project Settings → Environment
+  Variables, and deploy. `vercel.json`'s `buildCommand` runs `npm run build`
+  (a full `tsc` typecheck) as a build gate.
+- **Render:** connect the GitHub repo as a Blueprint — `render.yaml`
+  configures the build, start command and env vars. Paste `DATABASE_URL` and
+  `ANTHROPIC_API_KEY` in the dashboard. Auto-deploys on every push.
+- **Railway / Fly.io / any Docker host:** use the included `Dockerfile`.
+- **Any Linux VPS:** install Node ≥ 22, clone, `npm run build`, run
   `node dist/server.js` under systemd/pm2, put Caddy or nginx in front for HTTPS.
 
-Env keys are documented in `.env.example`. Back up the data directory — it
-contains the entire database and all uploaded files.
+Env keys are documented in `.env.example`. Neon's own dashboard/branching
+covers backups — there's no local data directory to worry about anymore.
 
 ## Roadmap (from the build plan)
 

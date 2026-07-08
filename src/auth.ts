@@ -33,19 +33,24 @@ function tokenHash(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
-export function createSession(res: ServerResponse, userId: number) {
+/** 'YYYY-MM-DD HH:MM:SS' UTC — matches the format Postgres's to_char(now(),...) produces, so lexical comparison works. */
+function sqlTimestamp(d: Date): string {
+  return d.toISOString().replace("T", " ").slice(0, 19);
+}
+
+export async function createSession(res: ServerResponse, userId: number): Promise<void> {
   const token = randomBytes(32).toString("hex");
   const expires = new Date(Date.now() + SESSION_DAYS * 864e5);
-  run("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)", tokenHash(token), userId, expires.toISOString());
+  await run("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)", tokenHash(token), userId, sqlTimestamp(expires));
   res.setHeader(
     "Set-Cookie",
     `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}`,
   );
 }
 
-export function destroySession(req: IncomingMessage, res: ServerResponse) {
+export async function destroySession(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const token = readCookie(req);
-  if (token) run("DELETE FROM sessions WHERE token_hash = ?", tokenHash(token));
+  if (token) await run("DELETE FROM sessions WHERE token_hash = ?", tokenHash(token));
   res.setHeader("Set-Cookie", `${COOKIE}=; Path=/; HttpOnly; Max-Age=0`);
 }
 
@@ -58,22 +63,23 @@ function readCookie(req: IncomingMessage): string | null {
   return null;
 }
 
-export function currentUser(req: IncomingMessage): SessionUser | null {
+export async function currentUser(req: IncomingMessage): Promise<SessionUser | null> {
   const token = readCookie(req);
   if (!token) return null;
-  const row = get(
+  const row = await get(
     `SELECT u.id, u.name, u.email, u.role, u.store_id FROM sessions s
      JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ? AND s.expires_at > datetime('now') AND u.active = 1`,
+     WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1`,
     tokenHash(token),
+    sqlTimestamp(new Date()),
   );
   if (!row) return null;
   return row as unknown as SessionUser;
 }
 
 /** Staff and admin can enter the OS; only admin passes adminOnly. */
-export function requireOs(req: IncomingMessage, res: ServerResponse, adminOnly = false): SessionUser | null {
-  const user = currentUser(req);
+export async function requireOs(req: IncomingMessage, res: ServerResponse, adminOnly = false): Promise<SessionUser | null> {
+  const user = await currentUser(req);
   if (!user || user.role === "CUSTOMER") {
     res.writeHead(303, { Location: "/os/login" });
     res.end();
@@ -87,8 +93,8 @@ export function requireOs(req: IncomingMessage, res: ServerResponse, adminOnly =
   return user;
 }
 
-export function requireCustomer(req: IncomingMessage, res: ServerResponse): SessionUser | null {
-  const user = currentUser(req);
+export async function requireCustomer(req: IncomingMessage, res: ServerResponse): Promise<SessionUser | null> {
+  const user = await currentUser(req);
   if (!user) {
     res.writeHead(303, { Location: "/account/login" });
     res.end();
@@ -98,6 +104,6 @@ export function requireCustomer(req: IncomingMessage, res: ServerResponse): Sess
 }
 
 // ── Audit log — every write action is attributed to a user ID ─────
-export function audit(userId: number | null, action: string, entity = "", detail = "") {
-  run("INSERT INTO audit_log (user_id, action, entity, detail) VALUES (?, ?, ?, ?)", userId, action, entity, detail.slice(0, 2000));
+export async function audit(userId: number | null, action: string, entity = "", detail = ""): Promise<void> {
+  await run("INSERT INTO audit_log (user_id, action, entity, detail) VALUES (?, ?, ?, ?)", userId, action, entity, detail.slice(0, 2000));
 }

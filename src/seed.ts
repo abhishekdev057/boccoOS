@@ -3,21 +3,30 @@
  * yields, budget heads, checklists, SOPs, policies, pass plans, users & store.
  * Idempotent — each block only runs when its table is empty.
  */
-import { db, get, run } from "./db.js";
+import { all, ensureSchema, get, run } from "./db.js";
 import { hashPassword } from "./auth.js";
 
+await ensureSchema();
+
+// One round trip for every table's emptiness check, instead of one each.
+const SEED_TABLES = [
+  "stores", "users", "menu_categories", "addons", "inventory_items", "recipes",
+  "sops", "checklists", "budget_heads", "policies", "compliance_items", "pass_plans",
+];
+const counts = await all(SEED_TABLES.map((t) => `SELECT '${t}' AS t, COUNT(*) AS c FROM ${t}`).join(" UNION ALL "));
+const emptyTables = new Set(counts.filter((r) => Number(r.c) === 0).map((r) => String(r.t)));
 function empty(table: string): boolean {
-  return Number((get(`SELECT COUNT(*) AS c FROM ${table}`) ?? { c: 0 }).c) === 0;
+  return emptyTables.has(table);
 }
 
 // ── Store & users ───────────────────────────────────────────────────
 if (empty("stores")) {
-  run("INSERT INTO stores (name, address) VALUES (?, ?)", "Bocco — Outlet 1", "Jaipur, Rajasthan");
+  await run("INSERT INTO stores (name, address) VALUES (?, ?)", "Bocco — Outlet 1", "Jaipur, Rajasthan");
   console.log("Seeded store: Bocco — Outlet 1");
 }
 
 if (empty("users")) {
-  const storeId = Number(get("SELECT id FROM stores LIMIT 1")!.id);
+  const storeId = Number((await get("SELECT id FROM stores LIMIT 1"))!.id);
   const defaultPass = hashPassword("bocco@123");
   const users: Array<[string, string, string]> = [
     ["Admin One", "admin1@bocco.in", "ADMIN"],
@@ -26,7 +35,7 @@ if (empty("users")) {
     ["Staff Two", "staff2@bocco.in", "STAFF"],
   ];
   for (const [name, email, role] of users) {
-    run("INSERT INTO users (name, email, pass_hash, role, store_id) VALUES (?, ?, ?, ?, ?)", name, email, defaultPass, role, storeId);
+    await run("INSERT INTO users (name, email, pass_hash, role, store_id) VALUES (?, ?, ?, ?, ?)", name, email, defaultPass, role, storeId);
   }
   console.log("Seeded users (password: bocco@123 — change after first login): " + users.map((u) => u[1]).join(", "));
 }
@@ -71,13 +80,14 @@ if (empty("menu_categories")) {
       ["Bocco cold brew coffee", "", 150, null],
     ]],
   ];
-  cats.forEach(([catName, items], i) => {
-    run("INSERT INTO menu_categories (name, sort) VALUES (?, ?)", catName, i);
-    const catId = Number(get("SELECT id FROM menu_categories WHERE name = ?", catName)!.id);
+  let sort = 0;
+  for (const [catName, items] of cats) {
+    await run("INSERT INTO menu_categories (name, sort) VALUES (?, ?)", catName, sort++);
+    const catId = Number((await get("SELECT id FROM menu_categories WHERE name = ?", catName))!.id);
     for (const [name, desc, reg, large] of items) {
-      run("INSERT INTO menu_items (category_id, name, description, price_regular, price_large) VALUES (?, ?, ?, ?, ?)", catId, name, desc, reg, large);
+      await run("INSERT INTO menu_items (category_id, name, description, price_regular, price_large) VALUES (?, ?, ?, ?, ?)", catId, name, desc, reg, large);
     }
-  });
+  }
   console.log("Seeded menu: 5 categories");
 }
 
@@ -87,7 +97,7 @@ if (empty("addons")) {
     ["Smoothie add-ons", [["Ice cream", 30], ["Dry fruits", 50], ["Roasted seeds", 30], ["Honey", 30], ["Nutella", 30], ["Protein powder", 50], ["Peanut butter", 30]]],
     ["Fruit bowl add-ons", [["Dry fruits", 50], ["Roasted seeds", 30], ["Granola", 30], ["Oreo", 20], ["Coconut flakes", 20], ["Peanut butter", 30], ["Nutella", 30], ["Honey", 30], ["Whipped cream", 30], ["Smoothie base (berry/mango/banana/papaya)", 50]]],
   ];
-  for (const [group, items] of groups) for (const [name, price] of items) run("INSERT INTO addons (group_name, name, price) VALUES (?, ?, ?)", group, name, price);
+  for (const [group, items] of groups) for (const [name, price] of items) await run("INSERT INTO addons (group_name, name, price) VALUES (?, ?, ?)", group, name, price);
   console.log("Seeded add-ons");
 }
 
@@ -142,38 +152,38 @@ if (empty("inventory_items")) {
     ["Straws", "pc", 100, 300, "Dry storage"],
   ];
   for (const [name, unit, yieldPct, par, storage] of items) {
-    run("INSERT INTO inventory_items (name, unit, yield_pct, par_level, storage_notes) VALUES (?, ?, ?, ?, ?)", name, unit, yieldPct, par, storage);
+    await run("INSERT INTO inventory_items (name, unit, yield_pct, par_level, storage_notes) VALUES (?, ?, ?, ?, ?)", name, unit, yieldPct, par, storage);
   }
   console.log(`Seeded ${items.length} inventory items`);
 }
 
 // ── Sample recipes (editable templates) ────────────────────────────
 if (empty("recipes")) {
-  const seedRecipe = (itemName: string, prepMin: number, ingredients: Array<[string, number, string]>, steps: string[], notes = "") => {
-    const item = get("SELECT id FROM menu_items WHERE name = ?", itemName);
+  const seedRecipe = async (itemName: string, prepMin: number, ingredients: Array<[string, number, string]>, steps: string[], notes = "") => {
+    const item = await get("SELECT id FROM menu_items WHERE name = ?", itemName);
     if (!item) return;
-    run("INSERT INTO recipes (menu_item_id, steps, prep_minutes, notes) VALUES (?, ?, ?, ?)", Number(item.id), JSON.stringify(steps), prepMin, notes);
-    const recipeId = Number(get("SELECT id FROM recipes WHERE menu_item_id = ?", Number(item.id))!.id);
+    await run("INSERT INTO recipes (menu_item_id, steps, prep_minutes, notes) VALUES (?, ?, ?, ?)", Number(item.id), JSON.stringify(steps), prepMin, notes);
+    const recipeId = Number((await get("SELECT id FROM recipes WHERE menu_item_id = ?", Number(item.id)))!.id);
     for (const [name, qty, unit] of ingredients) {
-      const inv = get("SELECT id FROM inventory_items WHERE name = ?", name);
-      run("INSERT INTO recipe_ingredients (recipe_id, inventory_item_id, name, qty, unit) VALUES (?, ?, ?, ?, ?)", recipeId, inv ? Number(inv.id) : null, name, qty, unit);
+      const inv = await get("SELECT id FROM inventory_items WHERE name = ?", name);
+      await run("INSERT INTO recipe_ingredients (recipe_id, inventory_item_id, name, qty, unit) VALUES (?, ?, ?, ?, ?)", recipeId, inv ? Number(inv.id) : null, name, qty, unit);
     }
   };
-  seedRecipe("Watermelon", 4, [["Watermelon", 450, "g (usable cubes)"], ["Ice", 50, "g"]], [
+  await seedRecipe("Watermelon", 4, [["Watermelon", 450, "g (usable cubes)"], ["Ice", 50, "g"]], [
     "Take 450 g chilled watermelon cubes (seedless side of the cut).",
     "Cold-press through the juicer — do not add water or sugar.",
     "Skim the light foam off the top with a spoon.",
     "Pour into a 300 ml cup (regular) — fill to the brim; large: 500 ml with 700 g cubes.",
     "Lid, straw, serve within 5 minutes of pressing.",
   ], "No sugar ever in cold press juices. Regular 300 ml / Large 500 ml.");
-  seedRecipe("Banana", 3, [["Banana", 2, "pc"], ["Milk", 200, "ml"], ["Honey", 10, "g"], ["Ice", 40, "g"]], [
+  await seedRecipe("Banana", 3, [["Banana", 2, "pc"], ["Milk", 200, "ml"], ["Honey", 10, "g"], ["Ice", 40, "g"]], [
     "Peel 2 ripe bananas, break into chunks.",
     "Add to blender with 200 ml chilled milk and 10 g honey.",
     "Blend 45–60 seconds until completely smooth.",
     "Pour into 400 ml smoothie cup, no gaps at the top.",
     "Serve immediately; offer add-ons before billing.",
   ]);
-  seedRecipe("Regular bowl", 5, [["Watermelon", 120, "g (cubes)"], ["Papaya", 120, "g (cubes)"], ["Banana", 1, "pc (sliced)"], ["Roasted seeds mix", 15, "g"]], [
+  await seedRecipe("Regular bowl", 5, [["Watermelon", 120, "g (cubes)"], ["Papaya", 120, "g (cubes)"], ["Banana", 1, "pc (sliced)"], ["Roasted seeds mix", 15, "g"]], [
     "Pick the 3 freshest fruits of the day (default: watermelon, papaya, banana).",
     "Cut fresh — never use cubes older than 4 hours.",
     "Arrange in sections, do not mix, colours alternating.",
@@ -193,7 +203,7 @@ if (empty("sops")) {
     ["What & when to order", "Inventory", "1. At closing, open Inventory → Closing order list — it compares stock to par levels.\n2. Order perishables (fruits, milk) daily for next-morning delivery; dry goods twice a week.\n3. Check tomorrow's Golden Pass production list before finalising quantities.\n4. Note today's mandi rates in Daily prices when the goods arrive."],
     ["Billing & day close", "Store ops", "1. Every sale goes through the Pine Labs machine — no exceptions, no verbal orders.\n2. At day end, export the day's orders CSV from Pine Labs.\n3. Upload the CSV in OS → Orders → Import. Check the totals match the machine summary.\n4. Complete the Closing checklist before locking up."],
   ];
-  for (const [title, cat, content] of sops) run("INSERT INTO sops (title, category, content) VALUES (?, ?, ?)", title, cat, content);
+  for (const [title, cat, content] of sops) await run("INSERT INTO sops (title, category, content) VALUES (?, ?, ?)", title, cat, content);
   console.log("Seeded SOPs");
 }
 
@@ -246,7 +256,7 @@ if (empty("checklists")) {
       "Checklist completion rate reviewed for the week",
     ]],
   ];
-  for (const [name, kind, items] of lists) run("INSERT INTO checklists (name, kind, items) VALUES (?, ?, ?)", name, kind, JSON.stringify(items));
+  for (const [name, kind, items] of lists) await run("INSERT INTO checklists (name, kind, items) VALUES (?, ?, ?)", name, kind, JSON.stringify(items));
   console.log("Seeded 4 checklists");
 }
 
@@ -262,7 +272,7 @@ if (empty("budget_heads")) {
     ["Marketing", 5000, 0],
     ["Miscellaneous", 3000, 0],
   ];
-  for (const [name, limit, fixed] of heads) run("INSERT INTO budget_heads (name, monthly_limit, is_fixed) VALUES (?, ?, ?)", name, limit, fixed);
+  for (const [name, limit, fixed] of heads) await run("INSERT INTO budget_heads (name, monthly_limit, is_fixed) VALUES (?, ?, ?)", name, limit, fixed);
   console.log("Seeded budget heads (limits are editable in Accounts → Budgets)");
 }
 
@@ -274,7 +284,7 @@ if (empty("policies")) {
     ["Hygiene & grooming", "Clean uniform, cap and apron every shift. Nails trimmed, no loose jewellery on prep hands. Hand wash every hour and after every cash handling. Illness (fever/cough/skin) must be reported — no fruit handling that day."],
     ["Cash & billing", "Every sale must be billed on the machine. Staff never edits or deletes bills — flag mistakes to admin. Cash drawer tallied at open and close by the person on shift."],
   ];
-  for (const [title, content] of policies) run("INSERT INTO policies (title, content) VALUES (?, ?)", title, content);
+  for (const [title, content] of policies) await run("INSERT INTO policies (title, content) VALUES (?, ?)", title, content);
   console.log("Seeded policies");
 }
 
@@ -288,16 +298,15 @@ if (empty("compliance_items")) {
     ["Water quality test (RO)", "safety", "half_yearly", ""],
     ["Trade licence renewal", "licence", "yearly", ""],
   ];
-  for (const [name, cat, freq, due] of items) run("INSERT INTO compliance_items (name, category, frequency, next_due) VALUES (?, ?, ?, ?)", name, cat, freq, due || null);
+  for (const [name, cat, freq, due] of items) await run("INSERT INTO compliance_items (name, category, frequency, next_due) VALUES (?, ?, ?, ?)", name, cat, freq, due || null);
   console.log("Seeded compliance items (set due dates in Compliance)");
 }
 
 // ── Golden Pass plans ───────────────────────────────────────────────
 if (empty("pass_plans")) {
-  run("INSERT INTO pass_plans (name, period, price, description) VALUES (?, ?, ?, ?)", "Golden Pass — Weekly", "weekly", 999, "1 fresh juice, bowl or smoothie every day for 7 days (~₹143/day).");
-  run("INSERT INTO pass_plans (name, period, price, description) VALUES (?, ?, ?, ?)", "Golden Pass — Monthly", "monthly", 3499, "1 fresh item every day for 30 days. Price editable in OS → Golden Pass.");
+  await run("INSERT INTO pass_plans (name, period, price, description) VALUES (?, ?, ?, ?)", "Golden Pass — Weekly", "weekly", 999, "1 fresh juice, bowl or smoothie every day for 7 days (~₹143/day).");
+  await run("INSERT INTO pass_plans (name, period, price, description) VALUES (?, ?, ?, ?)", "Golden Pass — Monthly", "monthly", 3499, "1 fresh item every day for 30 days. Price editable in OS → Golden Pass.");
   console.log("Seeded Golden Pass plans");
 }
 
-db.exec("PRAGMA optimize;");
 console.log("Seed complete.");

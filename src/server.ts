@@ -1,8 +1,13 @@
-/** Bocco platform server — zero-dependency Node HTTP server with a tiny router. */
+/**
+ * Bocco platform server — a tiny router over Node's http module. Vercel's
+ * Node.js "server" framework detects the createServer()+listen() call below
+ * at build time and wraps that Server instance as a single serverless
+ * function (no separate api/ handler file needed); the same file also runs
+ * as a normal persistent server locally, in Docker, and on Render.
+ */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createReadStream, existsSync } from "node:fs";
 import path from "node:path";
-import { UPLOADS_DIR } from "./db.js";
+import { ensureSchema, readUpload } from "./db.js";
 import { requireOs } from "./auth.js";
 import { notFound, send } from "./util.js";
 import { publicRoutes } from "./routes-public.js";
@@ -29,28 +34,37 @@ const routes: Route[] = [
   ...osPeopleRoutes,
 ];
 
-const MIME: Record<string, string> = {
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-  ".gif": "image/gif", ".pdf": "application/pdf", ".svg": "image/svg+xml", ".bin": "application/octet-stream",
-};
+// Schema + seed run once per process (idempotent either way).
+let booted: Promise<void> | null = null;
+function boot(): Promise<void> {
+  if (!booted) {
+    booted = (async () => {
+      await ensureSchema();
+      await import("./seed.js");
+    })().catch((e) => {
+      booted = null; // let the next request retry instead of failing forever
+      throw e;
+    });
+  }
+  return booted;
+}
 
-// Seed on boot (idempotent — only fills empty tables).
-await import("./seed.js");
-
-const server = createServer(async (req, res) => {
+export async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost");
   const pathName = decodeURIComponent(url.pathname);
 
   try {
+    await boot();
+
     // Uploaded files (invoices, KYC, health reports) — OS users only.
     if (pathName.startsWith("/files/")) {
-      const user = requireOs(req, res);
+      const user = await requireOs(req, res);
       if (!user) return;
       const name = path.basename(pathName); // strips any traversal
-      const file = path.join(UPLOADS_DIR, name);
-      if (!existsSync(file)) return notFound(res);
-      res.writeHead(200, { "Content-Type": MIME[path.extname(name).toLowerCase()] ?? "application/octet-stream" });
-      createReadStream(file).pipe(res);
+      const file = await readUpload(name);
+      if (!file) return notFound(res);
+      res.writeHead(200, { "Content-Type": file.contentType || "application/octet-stream" });
+      res.end(file.data);
       return;
     }
 
@@ -70,8 +84,11 @@ const server = createServer(async (req, res) => {
       res.end();
     }
   }
-});
+}
 
+const server = createServer((req, res) => {
+  void handleRequest(req, res);
+});
 const PORT = Number(process.env.PORT ?? 3000);
 server.listen(PORT, () => {
   console.log(`Bocco is running → http://localhost:${PORT}  (OS login: /os/login)`);

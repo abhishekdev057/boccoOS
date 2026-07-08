@@ -6,15 +6,16 @@ import { esc, h, inr, money, osLayout, raw, readForm, redirect, send, today } fr
 import type { Route } from "./server.js";
 import { storeOptions } from "./routes-os-core.js";
 
-function itemOptions(selected?: number): string {
-  return all("SELECT id, name, unit FROM inventory_items WHERE active = 1 ORDER BY name")
+async function itemOptions(selected?: number): Promise<string> {
+  const items = await all("SELECT id, name, unit FROM inventory_items WHERE active = 1 ORDER BY name");
+  return items
     .map((i) => `<option value="${i.id}" ${Number(i.id) === selected ? "selected" : ""}>${esc(String(i.name))} (${esc(String(i.unit))})</option>`)
     .join("");
 }
 
 /** Latest closing stock per item (from daily stock entries). */
-function latestStock(): Map<number, { closing: number; date: string }> {
-  const rows = all(
+async function latestStock(): Promise<Map<number, { closing: number; date: string }>> {
+  const rows = await all(
     `SELECT item_id, closing, entry_date FROM stock_entries s
      WHERE entry_date = (SELECT MAX(entry_date) FROM stock_entries s2 WHERE s2.item_id = s.item_id)`,
   );
@@ -23,12 +24,12 @@ function latestStock(): Map<number, { closing: number; date: string }> {
   return map;
 }
 
-function inventoryHome(msg = ""): string {
-  const items = all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
-  const stock = latestStock();
+async function inventoryHome(msg = ""): Promise<string> {
+  const items = await all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
+  const stock = await latestStock();
   const td = today();
-  const usedToday = new Map(all("SELECT item_id, SUM(used) u FROM stock_entries WHERE entry_date = ? GROUP BY item_id", td).map((r) => [Number(r.item_id), Number(r.u)]));
-  const priceToday = new Map(all("SELECT item_id, price FROM daily_prices WHERE price_date = ?", td).map((r) => [Number(r.item_id), Number(r.price)]));
+  const usedToday = new Map((await all("SELECT item_id, SUM(used) u FROM stock_entries WHERE entry_date = ? GROUP BY item_id", td)).map((r) => [Number(r.item_id), Number(r.u)]));
+  const priceToday = new Map((await all("SELECT item_id, price FROM daily_prices WHERE price_date = ?", td)).map((r) => [Number(r.item_id), Number(r.price)]));
 
   const rows = items
     .map((i) => {
@@ -66,17 +67,17 @@ function inventoryHome(msg = ""): string {
   <tbody>${raw(rows)}</tbody></table></div>`;
 }
 
-function purchasesPage(): string {
-  const list = all(
+async function purchasesPage(): Promise<string> {
+  const list = await all(
     `SELECT p.*, i.name item, i.unit FROM purchases p JOIN inventory_items i ON i.id = p.item_id ORDER BY p.buy_date DESC, p.id DESC LIMIT 60`,
   );
-  const monthTotal = get("SELECT COALESCE(SUM(total),0) s FROM purchases WHERE buy_date >= ?", today().slice(0, 7) + "-01")!;
+  const monthTotal = (await get("SELECT COALESCE(SUM(total),0) s FROM purchases WHERE buy_date >= ?", today().slice(0, 7) + "-01"))!;
   return h`
   <div class="cards"><div class="stat"><div class="label">This month — purchases</div><div class="value">${money(monthTotal.s)}</div></div></div>
   <div class="card"><h3>Record a purchase</h3>
   <form method="post" action="/os/inventory/purchase" class="grid">
-    <div><label>Store</label><select name="store_id">${raw(storeOptions())}</select></div>
-    <div><label>Item</label><select name="item_id">${raw(itemOptions())}</select></div>
+    <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
+    <div><label>Item</label><select name="item_id">${raw(await itemOptions())}</select></div>
     <div><label>Vendor</label><input name="vendor" placeholder="Mandi / vendor name"></div>
     <div><label>Date</label><input type="date" name="buy_date" value="${today()}"></div>
     <div><label>Quantity</label><input type="number" step="0.01" name="qty" required></div>
@@ -89,9 +90,9 @@ function purchasesPage(): string {
   </tbody></table></div>`;
 }
 
-function wastagePage(): string {
-  const list = all(`SELECT w.*, i.name item, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id ORDER BY w.waste_date DESC, w.id DESC LIMIT 60`);
-  const month = all(
+async function wastagePage(): Promise<string> {
+  const list = await all(`SELECT w.*, i.name item, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id ORDER BY w.waste_date DESC, w.id DESC LIMIT 60`);
+  const month = await all(
     `SELECT i.name, SUM(w.qty) q, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id
      WHERE w.waste_date >= ? GROUP BY w.item_id ORDER BY q DESC LIMIT 8`,
     today().slice(0, 7) + "-01",
@@ -99,8 +100,8 @@ function wastagePage(): string {
   return h`
   <div class="card"><h3>Log wastage</h3>
   <form method="post" action="/os/inventory/wastage" class="grid">
-    <div><label>Store</label><select name="store_id">${raw(storeOptions())}</select></div>
-    <div><label>Item</label><select name="item_id">${raw(itemOptions())}</select></div>
+    <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
+    <div><label>Item</label><select name="item_id">${raw(await itemOptions())}</select></div>
     <div><label>Quantity</label><input type="number" step="0.01" name="qty" required></div>
     <div><label>Reason</label><select name="reason"><option>spoilage</option><option>cutting loss</option><option>expiry</option><option>damaged in transit</option><option>other</option></select></div>
     <div><label>Date</label><input type="date" name="waste_date" value="${today()}"></div>
@@ -116,16 +117,16 @@ function wastagePage(): string {
   </tbody></table></div>`;
 }
 
-function entryPage(day: string): string {
-  const items = all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
+async function entryPage(day: string): Promise<string> {
+  const items = await all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
   const existing = new Map(
-    all("SELECT * FROM stock_entries WHERE entry_date = ?", day).map((r) => [Number(r.item_id), r]),
+    (await all("SELECT * FROM stock_entries WHERE entry_date = ?", day)).map((r) => [Number(r.item_id), r]),
   );
   const purchasesByItem = new Map(
-    all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day).map((r) => [Number(r.item_id), Number(r.q)]),
+    (await all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]),
   );
   const wasteByItem = new Map(
-    all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day).map((r) => [Number(r.item_id), Number(r.q)]),
+    (await all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]),
   );
   const rows = items
     .map((i) => {
@@ -157,9 +158,9 @@ function entryPage(day: string): string {
   </form>`;
 }
 
-function closingPage(advice = ""): string {
-  const items = all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
-  const stock = latestStock();
+async function closingPage(advice = ""): Promise<string> {
+  const items = await all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
+  const stock = await latestStock();
   const need = items
     .map((i) => {
       const s = stock.get(Number(i.id));
@@ -183,38 +184,38 @@ function closingPage(advice = ""): string {
 }
 
 export const osInventoryRoutes: Route[] = [
-  ["GET", /^\/os\/inventory$/, (req, res, _p, url) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os\/inventory$/, async (req, res, _p, url) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Inventory", inventoryHome(url.searchParams.get("msg") ?? ""), user, "/os/inventory"));
+    send(res, 200, osLayout("Inventory", await inventoryHome(url.searchParams.get("msg") ?? ""), user, "/os/inventory"));
   }],
   ["POST", /^\/os\/inventory\/item$/, async (req, res) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     const f = await readForm(req);
     const name = (f.get("name") ?? "").trim();
     if (name) {
-      const existing = get("SELECT id FROM inventory_items WHERE lower(name) = lower(?)", name);
+      const existing = await get("SELECT id FROM inventory_items WHERE lower(name) = lower(?)", name);
       if (existing) {
-        run("UPDATE inventory_items SET unit=?, yield_pct=?, par_level=?, storage_notes=?, active=1 WHERE id=?",
+        await run("UPDATE inventory_items SET unit=?, yield_pct=?, par_level=?, storage_notes=?, active=1 WHERE id=?",
           (f.get("unit") ?? "kg").trim(), Number(f.get("yield_pct")) || 100, Number(f.get("par_level")) || 0, (f.get("storage_notes") ?? "").trim(), Number(existing.id));
-        audit(user.id, "inventory.item.update", "inventory_items", name);
+        await audit(user.id, "inventory.item.update", "inventory_items", name);
       } else {
-        run("INSERT INTO inventory_items (name, unit, yield_pct, par_level, storage_notes) VALUES (?, ?, ?, ?, ?)",
+        await run("INSERT INTO inventory_items (name, unit, yield_pct, par_level, storage_notes) VALUES (?, ?, ?, ?, ?)",
           name, (f.get("unit") ?? "kg").trim(), Number(f.get("yield_pct")) || 100, Number(f.get("par_level")) || 0, (f.get("storage_notes") ?? "").trim());
-        audit(user.id, "inventory.item.add", "inventory_items", name);
+        await audit(user.id, "inventory.item.add", "inventory_items", name);
       }
     }
     redirect(res, "/os/inventory?msg=" + encodeURIComponent(`Saved ${name}.`));
   }],
 
-  ["GET", /^\/os\/inventory\/purchases$/, (req, res) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os\/inventory\/purchases$/, async (req, res) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Purchases", purchasesPage(), user, "/os/inventory"));
+    send(res, 200, osLayout("Purchases", await purchasesPage(), user, "/os/inventory"));
   }],
   ["POST", /^\/os\/inventory\/purchase$/, async (req, res) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     const f = await readForm(req);
     const qty = Number(f.get("qty")) || 0;
@@ -222,45 +223,45 @@ export const osInventoryRoutes: Route[] = [
     const itemId = Number(f.get("item_id"));
     const date = f.get("buy_date") || today();
     if (qty > 0 && itemId) {
-      run("INSERT INTO purchases (store_id, item_id, vendor, qty, rate, total, buy_date, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      await run("INSERT INTO purchases (store_id, item_id, vendor, qty, rate, total, buy_date, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         Number(f.get("store_id")) || 1, itemId, (f.get("vendor") ?? "").trim(), qty, rate, qty * rate, date, user.id);
-      run("INSERT INTO daily_prices (item_id, price_date, price) VALUES (?, ?, ?) ON CONFLICT(item_id, price_date) DO UPDATE SET price = excluded.price", itemId, date, rate);
-      audit(user.id, "inventory.purchase", "purchases", `item#${itemId} ${qty} @ ${rate}`);
+      await run("INSERT INTO daily_prices (item_id, price_date, price) VALUES (?, ?, ?) ON CONFLICT(item_id, price_date) DO UPDATE SET price = excluded.price", itemId, date, rate);
+      await audit(user.id, "inventory.purchase", "purchases", `item#${itemId} ${qty} @ ${rate}`);
     }
     redirect(res, "/os/inventory/purchases");
   }],
 
-  ["GET", /^\/os\/inventory\/wastage$/, (req, res) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os\/inventory\/wastage$/, async (req, res) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Wastage", wastagePage(), user, "/os/inventory"));
+    send(res, 200, osLayout("Wastage", await wastagePage(), user, "/os/inventory"));
   }],
   ["POST", /^\/os\/inventory\/wastage$/, async (req, res) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     const f = await readForm(req);
     const qty = Number(f.get("qty")) || 0;
     if (qty > 0) {
-      run("INSERT INTO wastage_log (store_id, item_id, qty, reason, waste_date, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+      await run("INSERT INTO wastage_log (store_id, item_id, qty, reason, waste_date, user_id) VALUES (?, ?, ?, ?, ?, ?)",
         Number(f.get("store_id")) || 1, Number(f.get("item_id")), qty, (f.get("reason") ?? "other").trim(), f.get("waste_date") || today(), user.id);
-      audit(user.id, "inventory.wastage", "wastage_log", `item#${f.get("item_id")} ${qty} (${f.get("reason")})`);
+      await audit(user.id, "inventory.wastage", "wastage_log", `item#${f.get("item_id")} ${qty} (${f.get("reason")})`);
     }
     redirect(res, "/os/inventory/wastage");
   }],
 
-  ["GET", /^\/os\/inventory\/entry$/, (req, res, _p, url) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os\/inventory\/entry$/, async (req, res, _p, url) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Daily stock entry", entryPage(url.searchParams.get("day") || today()), user, "/os/inventory"));
+    send(res, 200, osLayout("Daily stock entry", await entryPage(url.searchParams.get("day") || today()), user, "/os/inventory"));
   }],
   ["POST", /^\/os\/inventory\/entry$/, async (req, res) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     const f = await readForm(req);
     const day = f.get("day") || today();
-    const items = all("SELECT id FROM inventory_items WHERE active = 1");
-    const purchases = new Map(all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day).map((r) => [Number(r.item_id), Number(r.q)]));
-    const waste = new Map(all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day).map((r) => [Number(r.item_id), Number(r.q)]));
+    const items = await all("SELECT id FROM inventory_items WHERE active = 1");
+    const purchases = new Map((await all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]));
+    const waste = new Map((await all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]));
     let saved = 0;
     for (const it of items) {
       const id = Number(it.id);
@@ -268,7 +269,7 @@ export const osInventoryRoutes: Route[] = [
       const used = f.get(`used_${id}`);
       const closing = f.get(`close_${id}`);
       if ((opening ?? "") === "" && (used ?? "") === "" && (closing ?? "") === "") continue;
-      run(
+      await run(
         `INSERT INTO stock_entries (store_id, item_id, entry_date, opening, purchased, used, wasted, closing)
          VALUES (1, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(store_id, item_id, entry_date) DO UPDATE SET opening=excluded.opening, purchased=excluded.purchased, used=excluded.used, wasted=excluded.wasted, closing=excluded.closing`,
@@ -276,36 +277,35 @@ export const osInventoryRoutes: Route[] = [
       );
       saved++;
     }
-    audit(user.id, "inventory.stock_entry", "stock_entries", `${day}: ${saved} items`);
+    await audit(user.id, "inventory.stock_entry", "stock_entries", `${day}: ${saved} items`);
     redirect(res, "/os/inventory?msg=" + encodeURIComponent(`Stock saved for ${day} (${saved} items).`));
   }],
 
-  ["GET", /^\/os\/inventory\/closing$/, (req, res) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os\/inventory\/closing$/, async (req, res) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Closing order list", closingPage(), user, "/os/inventory"));
+    send(res, 200, osLayout("Closing order list", await closingPage(), user, "/os/inventory"));
   }],
   ["POST", /^\/os\/inventory\/closing-ai$/, async (req, res) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     let advice: string;
     if (!aiEnabled()) {
       advice = "AI advice needs ANTHROPIC_API_KEY set in the server environment.";
     } else {
-      const context = JSON.stringify({
-        items: all(`SELECT i.name, i.unit, i.yield_pct, i.par_level,
-          (SELECT closing FROM stock_entries s WHERE s.item_id = i.id ORDER BY entry_date DESC LIMIT 1) AS last_closing,
-          (SELECT ROUND(AVG(used),2) FROM stock_entries s WHERE s.item_id = i.id AND entry_date >= date('now','-7 days')) AS avg_daily_use,
-          (SELECT COALESCE(SUM(qty),0) FROM wastage_log w WHERE w.item_id = i.id AND waste_date >= date('now','-7 days')) AS wasted_7d
-          FROM inventory_items i WHERE i.active = 1`),
-      });
+      const items = await all(`SELECT i.name, i.unit, i.yield_pct, i.par_level,
+        (SELECT closing FROM stock_entries s WHERE s.item_id = i.id ORDER BY entry_date DESC LIMIT 1) AS last_closing,
+        (SELECT ROUND(AVG(used)::numeric,2) FROM stock_entries s WHERE s.item_id = i.id AND entry_date >= (CURRENT_DATE - 7)::text) AS avg_daily_use,
+        (SELECT COALESCE(SUM(qty),0) FROM wastage_log w WHERE w.item_id = i.id AND waste_date >= (CURRENT_DATE - 7)::text) AS wasted_7d
+        FROM inventory_items i WHERE i.active = 1`);
+      const context = JSON.stringify({ items });
       try {
         advice = await reorderAdvice(context);
-        audit(user.id, "ai.reorder_advice", "inventory", "");
+        await audit(user.id, "ai.reorder_advice", "inventory", "");
       } catch (e) {
         advice = "AI advice failed: " + String(e instanceof Error ? e.message : e);
       }
     }
-    send(res, 200, osLayout("Closing order list", closingPage(advice), user, "/os/inventory"));
+    send(res, 200, osLayout("Closing order list", await closingPage(advice), user, "/os/inventory"));
   }],
 ];

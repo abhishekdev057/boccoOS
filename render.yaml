@@ -1,20 +1,17 @@
 # Render blueprint — connect the GitHub repo on render.com and this file
-# configures everything: build, start, persistent disk, env vars.
+# configures everything: build, start, env vars. No persistent disk needed —
+# all state (including uploaded files) lives in Neon Postgres.
 services:
   - type: web
     name: bocco
     runtime: node
-    plan: starter # persistent disks need a paid instance (~$7/mo)
+    plan: free
     buildCommand: npm install && npm run build
     startCommand: node dist/server.js
     healthCheckPath: /
-    disk:
-      name: bocco-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
-      - key: BOCCO_DATA_DIR
-        value: /data
+      - key: DATABASE_URL
+        sync: false # paste your Neon connection string in the Render dashboard — never commit it
       - key: ANTHROPIC_MODEL
         value: claude-sonnet-5
       - key: ANTHROPIC_API_KEY

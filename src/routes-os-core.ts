@@ -6,8 +6,9 @@ import { barChart, esc, h, inr, money, osLayout, parseCsv, raw, readForm, readMu
 import type { Route } from "./server.js";
 
 // ── Helpers ─────────────────────────────────────────────────────────
-export function storeOptions(selected?: number): string {
-  return all("SELECT * FROM stores WHERE active = 1")
+export async function storeOptions(selected?: number): Promise<string> {
+  const stores = await all("SELECT * FROM stores WHERE active = 1");
+  return stores
     .map((s) => `<option value="${s.id}" ${Number(s.id) === selected ? "selected" : ""}>${esc(String(s.name))}</option>`)
     .join("");
 }
@@ -33,26 +34,26 @@ ${error ? `<div class="err">${esc(error)}</div>` : ""}
 </form></body></html>`;
 
 // ── Dashboard ───────────────────────────────────────────────────────
-function dashboard(userId: number): string {
+async function dashboard(userId: number): Promise<string> {
   const td = today();
   const month = thisMonth();
-  const sales = get("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", td)!;
-  const monthSales = get("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", month + "-01")!;
-  const monthExp = get("SELECT COALESCE(SUM(amount),0) s FROM expenses WHERE spend_date >= ?", month + "-01")!;
-  const lowStock = all(
+  const sales = (await get("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", td))!;
+  const monthSales = (await get("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", month + "-01"))!;
+  const monthExp = (await get("SELECT COALESCE(SUM(amount),0) s FROM expenses WHERE spend_date >= ?", month + "-01"))!;
+  const lowStock = await all(
     `SELECT i.name, i.par_level, i.unit, se.closing FROM inventory_items i
-     JOIN (SELECT item_id, closing, MAX(entry_date) FROM stock_entries GROUP BY item_id) se ON se.item_id = i.id
+     JOIN (SELECT DISTINCT ON (item_id) item_id, closing FROM stock_entries ORDER BY item_id, entry_date DESC) se ON se.item_id = i.id
      WHERE i.active = 1 AND se.closing < i.par_level ORDER BY (i.par_level - se.closing) DESC LIMIT 8`,
   );
-  const dueSoon = all(
-    `SELECT name, next_due FROM compliance_items WHERE active = 1 AND next_due IS NOT NULL AND next_due <= date('now', '+15 days') ORDER BY next_due LIMIT 6`,
+  const dueSoon = await all(
+    `SELECT name, next_due FROM compliance_items WHERE active = 1 AND next_due IS NOT NULL AND next_due <= (CURRENT_DATE + 15)::text ORDER BY next_due LIMIT 6`,
   );
-  const checkedToday = all("SELECT DISTINCT checklist_id FROM checklist_runs WHERE run_date = ?", td).length;
-  const activeSubs = get("SELECT COUNT(*) c FROM subscriptions WHERE status = 'active' AND end_date >= ?", td)!;
-  const last14 = all(
+  const checkedToday = (await all("SELECT DISTINCT checklist_id FROM checklist_runs WHERE run_date = ?", td)).length;
+  const activeSubs = (await get("SELECT COUNT(*) c FROM subscriptions WHERE status = 'active' AND end_date >= ?", td))!;
+  const last14 = (await all(
     `SELECT substr(ordered_at, 1, 10) d, SUM(amount) s FROM orders
-     WHERE ordered_at >= date('now', '-13 days') GROUP BY d ORDER BY d`,
-  ).map((r) => ({ label: String(r.d).slice(5), value: Number(r.s) }));
+     WHERE ordered_at >= (CURRENT_DATE - 13)::text GROUP BY d ORDER BY d`,
+  )).map((r) => ({ label: String(r.d).slice(5), value: Number(r.s) }));
   const aov = Number(sales.c) ? Number(sales.s) / Number(sales.c) : 0;
 
   return h`
@@ -89,11 +90,11 @@ function findCol(header: string[], ...names: string[]): number {
   return -1;
 }
 
-function ordersPage(msg = "", dayParam = ""): string {
+async function ordersPage(msg = "", dayParam = ""): Promise<string> {
   const day = dayParam || today();
-  const orders = all("SELECT * FROM orders WHERE substr(ordered_at,1,10) = ? ORDER BY ordered_at DESC", day);
-  const stats = get("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM orders WHERE substr(ordered_at,1,10) = ?", day)!;
-  const imports = all("SELECT oi.*, u.name AS uname FROM order_imports oi LEFT JOIN users u ON u.id = oi.user_id ORDER BY oi.id DESC LIMIT 6");
+  const orders = await all("SELECT * FROM orders WHERE substr(ordered_at,1,10) = ? ORDER BY ordered_at DESC", day);
+  const stats = (await get("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM orders WHERE substr(ordered_at,1,10) = ?", day))!;
+  const imports = await all("SELECT oi.*, u.name AS uname FROM order_imports oi LEFT JOIN users u ON u.id = oi.user_id ORDER BY oi.id DESC LIMIT 6");
   const rows = orders
     .map((o) => h`<tr><td class="num">${String(o.ordered_at).slice(11, 16) || "—"}</td><td>${o.ext_id}</td><td>${o.items_text}</td><td>${o.addons_text}</td><td>${o.payment_mode}</td><td class="r money">${money(o.amount)}</td></tr>`)
     .join("");
@@ -107,7 +108,7 @@ function ordersPage(msg = "", dayParam = ""): string {
   <div class="card">
     <h3>Import Pine Labs day-end CSV</h3>
     <form method="post" action="/os/orders/import" enctype="multipart/form-data" class="grid">
-      <div><label>Store</label><select name="store_id">${raw(storeOptions())}</select></div>
+      <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
       <div class="full"><label>CSV file</label><input type="file" name="csv" accept=".csv,text/csv" required></div>
       <div><button class="btn" type="submit">Import orders</button></div>
     </form>
@@ -131,30 +132,30 @@ export const osCoreRoutes: Route[] = [
   ["POST", /^\/os\/login$/, async (req, res) => {
     const f = await readForm(req);
     const email = (f.get("email") ?? "").trim().toLowerCase();
-    const user = get("SELECT * FROM users WHERE email = ? AND active = 1 AND role IN ('ADMIN','STAFF')", email);
+    const user = await get("SELECT * FROM users WHERE email = ? AND active = 1 AND role IN ('ADMIN','STAFF')", email);
     if (!user || !verifyPassword(f.get("password") ?? "", String(user.pass_hash))) {
       return send(res, 401, loginPage("Wrong email or password."));
     }
-    createSession(res, Number(user.id));
-    audit(Number(user.id), "login", "users", "OS");
+    await createSession(res, Number(user.id));
+    await audit(Number(user.id), "login", "users", "OS");
     redirect(res, "/os");
   }],
-  ["GET", /^\/os\/logout$/, (req, res) => { destroySession(req, res); redirect(res, "/os/login"); }],
+  ["GET", /^\/os\/logout$/, async (req, res) => { await destroySession(req, res); redirect(res, "/os/login"); }],
 
-  ["GET", /^\/os$/, (req, res) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os$/, async (req, res) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Dashboard", dashboard(user.id), user, "/os"));
+    send(res, 200, osLayout("Dashboard", await dashboard(user.id), user, "/os"));
   }],
 
-  ["GET", /^\/os\/orders$/, (req, res, _p, url) => {
-    const user = requireOs(req, res);
+  ["GET", /^\/os\/orders$/, async (req, res, _p, url) => {
+    const user = await requireOs(req, res);
     if (!user) return;
-    send(res, 200, osLayout("Order management", ordersPage(url.searchParams.get("msg") ?? "", url.searchParams.get("day") ?? ""), user, "/os/orders"));
+    send(res, 200, osLayout("Order management", await ordersPage(url.searchParams.get("msg") ?? "", url.searchParams.get("day") ?? ""), user, "/os/orders"));
   }],
 
   ["POST", /^\/os\/orders\/import$/, async (req, res) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     const { fields, files } = await readMultipart(req);
     const file = files.find((f) => f.field === "csv");
@@ -172,8 +173,11 @@ export const osCoreRoutes: Route[] = [
     const cPay = findCol(header, "payment", "mode", "tender");
     if (cAmount === -1) return redirect(res, "/os/orders?msg=" + encodeURIComponent("Couldn't find an amount/total column in this CSV. Send me one sample file and I'll map it."));
 
-    run("INSERT INTO order_imports (store_id, filename, row_count, user_id) VALUES (?, ?, ?, ?)", storeId, file.filename, rows.length - 1, user.id);
-    const importId = Number(get("SELECT last_insert_rowid() id")!.id);
+    const importRow = await get(
+      "INSERT INTO order_imports (store_id, filename, row_count, user_id) VALUES (?, ?, ?, ?) RETURNING id",
+      storeId, file.filename, rows.length - 1, user.id,
+    );
+    const importId = Number(importRow!.id);
     let added = 0, skipped = 0;
     for (let i = 1; i < rows.length; i++) {
       const r = rows[i];
@@ -183,7 +187,7 @@ export const osCoreRoutes: Route[] = [
       const orderedAt = time ? `${date} ${time.slice(0, 5)}` : date;
       const amount = Number(String(r[cAmount] ?? "").replace(/[^0-9.-]/g, "")) || 0;
       try {
-        run(
+        await run(
           "INSERT INTO orders (store_id, ext_id, ordered_at, items_text, addons_text, amount, payment_mode, import_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           storeId, extId || `row${i}`, orderedAt,
           cItems !== -1 ? (r[cItems] ?? "").trim() : "",
@@ -193,13 +197,13 @@ export const osCoreRoutes: Route[] = [
         added++;
       } catch { skipped++; }
     }
-    audit(user.id, "orders.import", "orders", `${file.filename}: +${added}, dup ${skipped}`);
+    await audit(user.id, "orders.import", "orders", `${file.filename}: +${added}, dup ${skipped}`);
     redirect(res, "/os/orders?msg=" + encodeURIComponent(`Imported ${added} orders${skipped ? `, skipped ${skipped} duplicates` : ""} from ${file.filename}.`));
   }],
 
   // ── AI search ────────────────────────────────────────────────────
   ["GET", /^\/os\/search$/, async (req, res, _p, url) => {
-    const user = requireOs(req, res);
+    const user = await requireOs(req, res);
     if (!user) return;
     const q = (url.searchParams.get("q") ?? "").trim();
     let body: string;
@@ -208,7 +212,7 @@ export const osCoreRoutes: Route[] = [
     } else if (!aiEnabled()) {
       body = `<div class="flash">AI search needs an Anthropic API key. Set <code>ANTHROPIC_API_KEY</code> in the server environment and restart.</div>`;
     } else {
-      audit(user.id, "ai.search", "", q);
+      await audit(user.id, "ai.search", "", q);
       try {
         const answer = await aiSearch(q);
         body = h`<div class="card"><p class="muted">You asked: “${q}”</p><div style="white-space:pre-wrap">${answer}</div></div>`;
@@ -220,12 +224,12 @@ export const osCoreRoutes: Route[] = [
   }],
 
   // ── Settings: stores, users, audit log (admin) ──────────────────
-  ["GET", /^\/os\/settings$/, (req, res) => {
-    const user = requireOs(req, res, true);
+  ["GET", /^\/os\/settings$/, async (req, res) => {
+    const user = await requireOs(req, res, true);
     if (!user) return;
-    const stores = all("SELECT * FROM stores ORDER BY id");
-    const users = all("SELECT * FROM users WHERE role IN ('ADMIN','STAFF') ORDER BY role, id");
-    const log = all("SELECT a.*, u.name uname FROM audit_log a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 40");
+    const stores = await all("SELECT * FROM stores ORDER BY id");
+    const users = await all("SELECT * FROM users WHERE role IN ('ADMIN','STAFF') ORDER BY role, id");
+    const log = await all("SELECT a.*, u.name uname FROM audit_log a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 40");
     const body = h`
     <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(330px,1fr))">
       <div class="card"><h3>Stores</h3>
@@ -258,43 +262,43 @@ export const osCoreRoutes: Route[] = [
   }],
 
   ["POST", /^\/os\/settings\/store$/, async (req, res) => {
-    const user = requireOs(req, res, true);
+    const user = await requireOs(req, res, true);
     if (!user) return;
     const f = await readForm(req);
-    run("INSERT INTO stores (name, address) VALUES (?, ?)", (f.get("name") ?? "").trim(), (f.get("address") ?? "").trim());
-    audit(user.id, "settings.store.add", "stores", f.get("name") ?? "");
+    await run("INSERT INTO stores (name, address) VALUES (?, ?)", (f.get("name") ?? "").trim(), (f.get("address") ?? "").trim());
+    await audit(user.id, "settings.store.add", "stores", f.get("name") ?? "");
     redirect(res, "/os/settings");
   }],
   ["POST", /^\/os\/settings\/user$/, async (req, res) => {
-    const user = requireOs(req, res, true);
+    const user = await requireOs(req, res, true);
     if (!user) return;
     const f = await readForm(req);
     const email = (f.get("email") ?? "").trim().toLowerCase();
-    if (!get("SELECT id FROM users WHERE email = ?", email)) {
-      run("INSERT INTO users (name, email, pass_hash, role) VALUES (?, ?, ?, ?)", (f.get("name") ?? "").trim(), email, hashPassword(f.get("password") ?? ""), f.get("role") === "ADMIN" ? "ADMIN" : "STAFF");
-      audit(user.id, "settings.user.add", "users", `${email} (${f.get("role")})`);
+    if (!(await get("SELECT id FROM users WHERE email = ?", email))) {
+      await run("INSERT INTO users (name, email, pass_hash, role) VALUES (?, ?, ?, ?)", (f.get("name") ?? "").trim(), email, hashPassword(f.get("password") ?? ""), f.get("role") === "ADMIN" ? "ADMIN" : "STAFF");
+      await audit(user.id, "settings.user.add", "users", `${email} (${f.get("role")})`);
     }
     redirect(res, "/os/settings");
   }],
   ["POST", /^\/os\/settings\/user-off$/, async (req, res) => {
-    const user = requireOs(req, res, true);
+    const user = await requireOs(req, res, true);
     if (!user) return;
     const f = await readForm(req);
     const id = Number(f.get("id"));
     if (id !== user.id) {
-      run("UPDATE users SET active = 0 WHERE id = ?", id);
-      run("DELETE FROM sessions WHERE user_id = ?", id);
-      audit(user.id, "settings.user.deactivate", "users", `#${id}`);
+      await run("UPDATE users SET active = 0 WHERE id = ?", id);
+      await run("DELETE FROM sessions WHERE user_id = ?", id);
+      await audit(user.id, "settings.user.deactivate", "users", `#${id}`);
     }
     redirect(res, "/os/settings");
   }],
   ["POST", /^\/os\/settings\/reset-pass$/, async (req, res) => {
-    const user = requireOs(req, res, true);
+    const user = await requireOs(req, res, true);
     if (!user) return;
     const f = await readForm(req);
     const email = (f.get("email") ?? "").trim().toLowerCase();
-    run("UPDATE users SET pass_hash = ? WHERE email = ?", hashPassword(f.get("password") ?? ""), email);
-    audit(user.id, "settings.user.reset_password", "users", email);
+    await run("UPDATE users SET pass_hash = ? WHERE email = ?", hashPassword(f.get("password") ?? ""), email);
+    await audit(user.id, "settings.user.reset_password", "users", email);
     redirect(res, "/os/settings");
   }],
 ];
