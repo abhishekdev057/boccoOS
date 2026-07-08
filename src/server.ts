@@ -93,3 +93,7 @@ const PORT = Number(process.env.PORT ?? 3000);
 server.listen(PORT, () => {
   console.log(`Bocco is running → http://localhost:${PORT}  (OS login: /os/login)`);
 });
+
+// Vercel's Node.js runtime wraps a module's default export as the per-request
+// handler for the Serverless Function it builds from this file.
+export default handleRequest;
