@@ -25,10 +25,20 @@ async function budgetStatus(month: string) {
 }
 
 async function accountsPage(month: string, flash = "", aiAnswer = ""): Promise<string> {
-  const heads = await budgetStatus(month);
+  const [heads, revenueRow, expenses, storeOptionsHtml, headOptionsHtml] = await Promise.all([
+    budgetStatus(month),
+    get("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE substr(ordered_at,1,7) = ?", month),
+    all(
+      `SELECT e.*, b.name head FROM expenses e JOIN budget_heads b ON b.id = e.head_id
+       WHERE substr(e.spend_date,1,7) = ? ORDER BY e.spend_date DESC, e.id DESC LIMIT 80`,
+      month,
+    ),
+    storeOptions(),
+    headOptions(),
+  ]);
+  const revenue = revenueRow!;
   const totalBudget = heads.reduce((a, r) => a + Number(r.monthly_limit), 0);
   const totalSpent = heads.reduce((a, r) => a + Number(r.spent), 0);
-  const revenue = (await get("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE substr(ordered_at,1,7) = ?", month))!;
   const fixed = heads.filter((r) => Number(r.is_fixed)).reduce((a, r) => a + Number(r.spent), 0);
   const variable = totalSpent - fixed;
 
@@ -47,11 +57,6 @@ async function accountsPage(month: string, flash = "", aiAnswer = ""): Promise<s
     })
     .join("");
 
-  const expenses = await all(
-    `SELECT e.*, b.name head FROM expenses e JOIN budget_heads b ON b.id = e.head_id
-     WHERE substr(e.spend_date,1,7) = ? ORDER BY e.spend_date DESC, e.id DESC LIMIT 80`,
-    month,
-  );
   const expRows = expenses
     .map((e) => h`<tr><td class="num">${e.spend_date}</td><td>${e.head}</td><td>${e.vendor}<br><span class="muted">${e.description}</span></td>
     <td>${e.invoice_file ? raw(`<a href="/files/${esc(String(e.invoice_file))}" target="_blank">bill</a>`) : ""} ${e.source === "ai_invoice" ? raw(`<span class="pill warn">AI</span>`) : ""}</td>
@@ -99,17 +104,17 @@ async function accountsPage(month: string, flash = "", aiAnswer = ""): Promise<s
       <p class="muted">Photograph the bill — date, vendor, amount and budget head are read automatically; you confirm before it's saved.</p>
       <form method="post" action="/os/accounts/invoice-ai" enctype="multipart/form-data" class="grid">
         <div class="full"><label>Bill / receipt photo</label><input type="file" name="photo" accept="image/*" required></div>
-        <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
+        <div><label>Store</label><select name="store_id">${raw(storeOptionsHtml)}</select></div>
         <div><button class="btn" type="submit">Read the bill</button></div>
       </form></div>
     <div class="card"><h3>Manual entry</h3>
       <form method="post" action="/os/accounts/expense" class="grid">
         <div><label>Date</label><input type="date" name="spend_date" value="${today()}"></div>
-        <div><label>Head</label><select name="head_id">${raw(await headOptions())}</select></div>
+        <div><label>Head</label><select name="head_id">${raw(headOptionsHtml)}</select></div>
         <div><label>Vendor</label><input name="vendor"></div>
         <div><label>Amount</label><input type="number" step="0.01" name="amount" required></div>
         <div class="full"><label>Description</label><input name="description"></div>
-        <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
+        <div><label>Store</label><select name="store_id">${raw(storeOptionsHtml)}</select></div>
         <div><button class="btn" type="submit">Save expense</button></div>
       </form></div>
   </div>

@@ -81,8 +81,14 @@ async function recipePage(itemId: number): Promise<string> {
 // ── SOPs & checklists ──────────────────────────────────────────────
 async function sopsPage(msg = ""): Promise<string> {
   const td = today();
-  const checklists = await all("SELECT * FROM checklists ORDER BY id");
-  const runsToday = new Map((await all("SELECT checklist_id, COUNT(*) c FROM checklist_runs WHERE run_date = ? GROUP BY checklist_id", td)).map((r) => [Number(r.checklist_id), Number(r.c)]));
+  const [checklists, runsTodayRows, sops, history] = await Promise.all([
+    all("SELECT * FROM checklists ORDER BY id"),
+    all("SELECT checklist_id, COUNT(*) c FROM checklist_runs WHERE run_date = ? GROUP BY checklist_id", td),
+    all("SELECT * FROM sops ORDER BY category, title"),
+    all(`SELECT r.*, c.name cname, u.name uname FROM checklist_runs r JOIN checklists c ON c.id = r.checklist_id JOIN users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 20`),
+  ]);
+  const runsToday = new Map(runsTodayRows.map((r) => [Number(r.checklist_id), Number(r.c)]));
+  const checklistItemCount = new Map(checklists.map((c) => [Number(c.id), JSON.parse(String(c.items || "[]")).length]));
   const checklistCards = checklists
     .map((c) => {
       const items: string[] = JSON.parse(String(c.items || "[]"));
@@ -94,25 +100,18 @@ async function sopsPage(msg = ""): Promise<string> {
     })
     .join("");
 
-  const sops = await all("SELECT * FROM sops ORDER BY category, title");
   const cats = [...new Set(sops.map((s) => String(s.category)))];
   const sopSections = cats
     .map((cat) => h`<h3>${cat}</h3>${raw(sops.filter((s) => s.category === cat).map((s) => h`<details class="card" style="margin-bottom:10px"><summary style="cursor:pointer;font-weight:600;color:var(--maroon)">${s.title}</summary><div style="white-space:pre-wrap;margin-top:10px">${s.content}</div></details>`).join(""))}`)
     .join("");
 
-  const history = await all(
-    `SELECT r.*, c.name cname, u.name uname FROM checklist_runs r JOIN checklists c ON c.id = r.checklist_id JOIN users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 20`,
-  );
-  const historyRows = (
-    await Promise.all(
-      history.map(async (r) => {
-        const cl = await get("SELECT items FROM checklists WHERE id = ?", Number(r.checklist_id));
-        const total = JSON.parse(String(cl?.items || "[]")).length;
-        const done = JSON.parse(String(r.done_items || "[]")).length;
-        return h`<tr><td class="num">${r.run_date}</td><td>${r.cname}</td><td>${r.uname}</td><td class="r num">${done}/${total} ${done < total ? raw(`<span class="pill warn">partial</span>`) : ""}</td><td>${r.note}</td></tr>`;
-      }),
-    )
-  ).join("");
+  const historyRows = history
+    .map((r) => {
+      const total = checklistItemCount.get(Number(r.checklist_id)) ?? 0;
+      const done = JSON.parse(String(r.done_items || "[]")).length;
+      return h`<tr><td class="num">${r.run_date}</td><td>${r.cname}</td><td>${r.uname}</td><td class="r num">${done}/${total} ${done < total ? raw(`<span class="pill warn">partial</span>`) : ""}</td><td>${r.note}</td></tr>`;
+    })
+    .join("");
 
   return h`
   ${msg ? raw(`<div class="flash">${esc(msg)}</div>`) : ""}

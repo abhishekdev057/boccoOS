@@ -1,10 +1,14 @@
 /**
- * Bocco OS database layer — Neon Postgres over the serverless HTTP driver.
- * The schema covers every OS module. Uploaded files (invoices, KYC, health
- * reports) are stored as base64 text in Postgres too — Vercel's filesystem
- * is read-only/ephemeral, so nothing can live on disk between requests.
+ * Bocco OS database layer — Neon Postgres over the serverless driver's
+ * WebSocket `Pool` (not the one-shot HTTP `neon()` client): most pages fire
+ * many queries per request, so one kept-alive connection per invocation
+ * beats paying a fresh TLS handshake for every single query. The schema
+ * covers every OS module. Uploaded files (invoices, KYC, health reports)
+ * are stored as base64 text in Postgres too — Vercel's filesystem is
+ * read-only/ephemeral, so nothing can live on disk between requests.
  */
-import { neon } from "@neondatabase/serverless";
+import { Pool, neonConfig } from "@neondatabase/serverless";
+import ws from "ws";
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) {
@@ -13,7 +17,14 @@ if (!connectionString) {
   );
 }
 
-const sql = neon(connectionString);
+// Node has no built-in WebSocket client old enough to matter here — wire the `ws` package in.
+neonConfig.webSocketConstructor = ws;
+// Reuse one physical connection across the several queries a single request
+// makes; Neon's pooler still sits behind it, so this stays cheap to hold open.
+neonConfig.poolQueryViaFetch = false;
+
+const pool = new Pool({ connectionString, maxUses: Infinity, idleTimeoutMillis: 10_000 });
+pool.on("error", (err) => console.error("[db] idle pool client error:", err.message));
 
 export type Row = Record<string, unknown>;
 
@@ -24,17 +35,20 @@ function toPositional(query: string): string {
 }
 
 /**
- * Neon endpoints auto-suspend when idle (free/scale-to-zero tier) — the
- * request that wakes one up can fail transiently with a retryable "Control
- * plane request failed" error. Retry a few times with backoff before giving up.
+ * Neon endpoints auto-suspend when idle (free/scale-to-zero tier), and a
+ * pooled connection can go stale between invocations — both surface as a
+ * transient failure on the first query. Retry a few times with backoff.
  */
 async function execWithRetry(query: string, params: unknown[]): Promise<Row[]> {
   const attempts = 4;
   for (let i = 1; i <= attempts; i++) {
     try {
-      return (await sql(query, params)) as unknown as Row[];
+      const result = await pool.query(query, params);
+      return result.rows as Row[];
     } catch (e) {
-      const retryable = (e as { ["neon:retryable"]?: boolean })["neon:retryable"] === true;
+      const retryable =
+        (e as { ["neon:retryable"]?: boolean })["neon:retryable"] === true ||
+        /Connection terminated|connection reset|ECONNRESET|read ECONNRESET/i.test(String((e as Error)?.message));
       if (!retryable || i === attempts) throw e;
       await new Promise((r) => setTimeout(r, 300 * i));
     }

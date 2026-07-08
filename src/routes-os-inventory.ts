@@ -25,11 +25,15 @@ async function latestStock(): Promise<Map<number, { closing: number; date: strin
 }
 
 async function inventoryHome(msg = ""): Promise<string> {
-  const items = await all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
-  const stock = await latestStock();
   const td = today();
-  const usedToday = new Map((await all("SELECT item_id, SUM(used) u FROM stock_entries WHERE entry_date = ? GROUP BY item_id", td)).map((r) => [Number(r.item_id), Number(r.u)]));
-  const priceToday = new Map((await all("SELECT item_id, price FROM daily_prices WHERE price_date = ?", td)).map((r) => [Number(r.item_id), Number(r.price)]));
+  const [items, stock, usedTodayRows, priceTodayRows] = await Promise.all([
+    all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name"),
+    latestStock(),
+    all("SELECT item_id, SUM(used) u FROM stock_entries WHERE entry_date = ? GROUP BY item_id", td),
+    all("SELECT item_id, price FROM daily_prices WHERE price_date = ?", td),
+  ]);
+  const usedToday = new Map(usedTodayRows.map((r) => [Number(r.item_id), Number(r.u)]));
+  const priceToday = new Map(priceTodayRows.map((r) => [Number(r.item_id), Number(r.price)]));
 
   const rows = items
     .map((i) => {
@@ -68,16 +72,19 @@ async function inventoryHome(msg = ""): Promise<string> {
 }
 
 async function purchasesPage(): Promise<string> {
-  const list = await all(
-    `SELECT p.*, i.name item, i.unit FROM purchases p JOIN inventory_items i ON i.id = p.item_id ORDER BY p.buy_date DESC, p.id DESC LIMIT 60`,
-  );
-  const monthTotal = (await get("SELECT COALESCE(SUM(total),0) s FROM purchases WHERE buy_date >= ?", today().slice(0, 7) + "-01"))!;
+  const [list, monthTotalRow, storeOptionsHtml, itemOptionsHtml] = await Promise.all([
+    all(`SELECT p.*, i.name item, i.unit FROM purchases p JOIN inventory_items i ON i.id = p.item_id ORDER BY p.buy_date DESC, p.id DESC LIMIT 60`),
+    get("SELECT COALESCE(SUM(total),0) s FROM purchases WHERE buy_date >= ?", today().slice(0, 7) + "-01"),
+    storeOptions(),
+    itemOptions(),
+  ]);
+  const monthTotal = monthTotalRow!;
   return h`
   <div class="cards"><div class="stat"><div class="label">This month — purchases</div><div class="value">${money(monthTotal.s)}</div></div></div>
   <div class="card"><h3>Record a purchase</h3>
   <form method="post" action="/os/inventory/purchase" class="grid">
-    <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
-    <div><label>Item</label><select name="item_id">${raw(await itemOptions())}</select></div>
+    <div><label>Store</label><select name="store_id">${raw(storeOptionsHtml)}</select></div>
+    <div><label>Item</label><select name="item_id">${raw(itemOptionsHtml)}</select></div>
     <div><label>Vendor</label><input name="vendor" placeholder="Mandi / vendor name"></div>
     <div><label>Date</label><input type="date" name="buy_date" value="${today()}"></div>
     <div><label>Quantity</label><input type="number" step="0.01" name="qty" required></div>
@@ -91,17 +98,21 @@ async function purchasesPage(): Promise<string> {
 }
 
 async function wastagePage(): Promise<string> {
-  const list = await all(`SELECT w.*, i.name item, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id ORDER BY w.waste_date DESC, w.id DESC LIMIT 60`);
-  const month = await all(
-    `SELECT i.name, SUM(w.qty) q, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id
-     WHERE w.waste_date >= ? GROUP BY w.item_id ORDER BY q DESC LIMIT 8`,
-    today().slice(0, 7) + "-01",
-  );
+  const [list, month, storeOptionsHtml, itemOptionsHtml] = await Promise.all([
+    all(`SELECT w.*, i.name item, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id ORDER BY w.waste_date DESC, w.id DESC LIMIT 60`),
+    all(
+      `SELECT i.name, SUM(w.qty) q, i.unit FROM wastage_log w JOIN inventory_items i ON i.id = w.item_id
+       WHERE w.waste_date >= ? GROUP BY i.id ORDER BY q DESC LIMIT 8`,
+      today().slice(0, 7) + "-01",
+    ),
+    storeOptions(),
+    itemOptions(),
+  ]);
   return h`
   <div class="card"><h3>Log wastage</h3>
   <form method="post" action="/os/inventory/wastage" class="grid">
-    <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
-    <div><label>Item</label><select name="item_id">${raw(await itemOptions())}</select></div>
+    <div><label>Store</label><select name="store_id">${raw(storeOptionsHtml)}</select></div>
+    <div><label>Item</label><select name="item_id">${raw(itemOptionsHtml)}</select></div>
     <div><label>Quantity</label><input type="number" step="0.01" name="qty" required></div>
     <div><label>Reason</label><select name="reason"><option>spoilage</option><option>cutting loss</option><option>expiry</option><option>damaged in transit</option><option>other</option></select></div>
     <div><label>Date</label><input type="date" name="waste_date" value="${today()}"></div>
@@ -118,16 +129,15 @@ async function wastagePage(): Promise<string> {
 }
 
 async function entryPage(day: string): Promise<string> {
-  const items = await all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
-  const existing = new Map(
-    (await all("SELECT * FROM stock_entries WHERE entry_date = ?", day)).map((r) => [Number(r.item_id), r]),
-  );
-  const purchasesByItem = new Map(
-    (await all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]),
-  );
-  const wasteByItem = new Map(
-    (await all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]),
-  );
+  const [items, existingRows, purchasesByItemRows, wasteByItemRows] = await Promise.all([
+    all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name"),
+    all("SELECT * FROM stock_entries WHERE entry_date = ?", day),
+    all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day),
+    all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day),
+  ]);
+  const existing = new Map(existingRows.map((r) => [Number(r.item_id), r]));
+  const purchasesByItem = new Map(purchasesByItemRows.map((r) => [Number(r.item_id), Number(r.q)]));
+  const wasteByItem = new Map(wasteByItemRows.map((r) => [Number(r.item_id), Number(r.q)]));
   const rows = items
     .map((i) => {
       const e = existing.get(Number(i.id));
@@ -159,8 +169,10 @@ async function entryPage(day: string): Promise<string> {
 }
 
 async function closingPage(advice = ""): Promise<string> {
-  const items = await all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name");
-  const stock = await latestStock();
+  const [items, stock] = await Promise.all([
+    all("SELECT * FROM inventory_items WHERE active = 1 ORDER BY name"),
+    latestStock(),
+  ]);
   const need = items
     .map((i) => {
       const s = stock.get(Number(i.id));
@@ -259,24 +271,27 @@ export const osInventoryRoutes: Route[] = [
     if (!user) return;
     const f = await readForm(req);
     const day = f.get("day") || today();
-    const items = await all("SELECT id FROM inventory_items WHERE active = 1");
-    const purchases = new Map((await all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]));
-    const waste = new Map((await all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day)).map((r) => [Number(r.item_id), Number(r.q)]));
-    let saved = 0;
-    for (const it of items) {
-      const id = Number(it.id);
-      const opening = f.get(`open_${id}`);
-      const used = f.get(`used_${id}`);
-      const closing = f.get(`close_${id}`);
-      if ((opening ?? "") === "" && (used ?? "") === "" && (closing ?? "") === "") continue;
-      await run(
-        `INSERT INTO stock_entries (store_id, item_id, entry_date, opening, purchased, used, wasted, closing)
-         VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(store_id, item_id, entry_date) DO UPDATE SET opening=excluded.opening, purchased=excluded.purchased, used=excluded.used, wasted=excluded.wasted, closing=excluded.closing`,
-        id, day, Number(opening) || 0, purchases.get(id) ?? 0, Number(used) || 0, waste.get(id) ?? 0, Number(closing) || 0,
-      );
-      saved++;
-    }
+    const [items, purchasesRows, wasteRows] = await Promise.all([
+      all("SELECT id FROM inventory_items WHERE active = 1"),
+      all("SELECT item_id, SUM(qty) q FROM purchases WHERE buy_date = ? GROUP BY item_id", day),
+      all("SELECT item_id, SUM(qty) q FROM wastage_log WHERE waste_date = ? GROUP BY item_id", day),
+    ]);
+    const purchases = new Map(purchasesRows.map((r) => [Number(r.item_id), Number(r.q)]));
+    const waste = new Map(wasteRows.map((r) => [Number(r.item_id), Number(r.q)]));
+    const toSave = items
+      .map((it) => Number(it.id))
+      .filter((id) => (f.get(`open_${id}`) ?? "") !== "" || (f.get(`used_${id}`) ?? "") !== "" || (f.get(`close_${id}`) ?? "") !== "");
+    await Promise.all(
+      toSave.map((id) =>
+        run(
+          `INSERT INTO stock_entries (store_id, item_id, entry_date, opening, purchased, used, wasted, closing)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(store_id, item_id, entry_date) DO UPDATE SET opening=excluded.opening, purchased=excluded.purchased, used=excluded.used, wasted=excluded.wasted, closing=excluded.closing`,
+          id, day, Number(f.get(`open_${id}`)) || 0, purchases.get(id) ?? 0, Number(f.get(`used_${id}`)) || 0, waste.get(id) ?? 0, Number(f.get(`close_${id}`)) || 0,
+        ),
+      ),
+    );
+    const saved = toSave.length;
     await audit(user.id, "inventory.stock_entry", "stock_entries", `${day}: ${saved} items`);
     redirect(res, "/os/inventory?msg=" + encodeURIComponent(`Stock saved for ${day} (${saved} items).`));
   }],

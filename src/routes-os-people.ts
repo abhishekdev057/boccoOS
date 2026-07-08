@@ -9,12 +9,20 @@ import { storeOptions } from "./routes-os-core.js";
 
 // ── Staff ───────────────────────────────────────────────────────────
 async function staffPage(msg = ""): Promise<string> {
-  const staff = await all("SELECT * FROM staff_profiles WHERE active = 1 ORDER BY name");
   const td = today();
   const month = thisMonth();
-  const attToday = new Map((await all("SELECT staff_id, status, in_time, out_time FROM attendance WHERE att_date = ?", td)).map((r) => [Number(r.staff_id), r]));
-  const paidThisMonth = new Map((await all("SELECT staff_id, SUM(amount) s FROM salary_payments WHERE pay_month = ? GROUP BY staff_id", month)).map((r) => [Number(r.staff_id), Number(r.s)]));
-  const presentDays = new Map((await all("SELECT staff_id, COUNT(*) c FROM attendance WHERE att_date LIKE ? AND status IN ('present','half_day') GROUP BY staff_id", month + "%")).map((r) => [Number(r.staff_id), Number(r.c)]));
+  const [staff, attTodayRows, paidThisMonthRows, presentDaysRows, payments, policies, storeOptionsHtml] = await Promise.all([
+    all("SELECT * FROM staff_profiles WHERE active = 1 ORDER BY name"),
+    all("SELECT staff_id, status, in_time, out_time FROM attendance WHERE att_date = ?", td),
+    all("SELECT staff_id, SUM(amount) s FROM salary_payments WHERE pay_month = ? GROUP BY staff_id", month),
+    all("SELECT staff_id, COUNT(*) c FROM attendance WHERE att_date LIKE ? AND status IN ('present','half_day') GROUP BY staff_id", month + "%"),
+    all("SELECT sp.*, s.name FROM salary_payments sp JOIN staff_profiles s ON s.id = sp.staff_id ORDER BY sp.id DESC LIMIT 15"),
+    all("SELECT * FROM policies ORDER BY id"),
+    storeOptions(),
+  ]);
+  const attToday = new Map(attTodayRows.map((r) => [Number(r.staff_id), r]));
+  const paidThisMonth = new Map(paidThisMonthRows.map((r) => [Number(r.staff_id), Number(r.s)]));
+  const presentDays = new Map(presentDaysRows.map((r) => [Number(r.staff_id), Number(r.c)]));
 
   const rows = staff
     .map((s) => {
@@ -33,10 +41,6 @@ async function staffPage(msg = ""): Promise<string> {
     })
     .join("");
 
-  const payments = await all("SELECT sp.*, s.name FROM salary_payments sp JOIN staff_profiles s ON s.id = sp.staff_id ORDER BY sp.id DESC LIMIT 15");
-  const policies = await all("SELECT * FROM policies ORDER BY id");
-  const activeStaff = await all("SELECT id, name FROM staff_profiles WHERE active = 1");
-
   return h`
   ${msg ? raw(`<div class="flash">${esc(msg)}</div>`) : ""}
   <h2>Team — today (${td})</h2>
@@ -54,14 +58,14 @@ async function staffPage(msg = ""): Promise<string> {
         <div><label>Weekly off</label><select name="weekly_off">${raw(["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((d) => `<option>${d}</option>`).join(""))}</select></div>
         <div><label>Shift start</label><input type="time" name="shift_start" value="09:00"></div>
         <div><label>Shift end</label><input type="time" name="shift_end" value="21:00"></div>
-        <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
+        <div><label>Store</label><select name="store_id">${raw(storeOptionsHtml)}</select></div>
         <div><label>KYC document (Aadhaar etc.)</label><input type="file" name="kyc" accept=".pdf,image/*"></div>
         <div class="full"><label>KYC notes</label><input name="kyc_notes" placeholder="Aadhaar no, address verified on…"></div>
         <div><button class="btn" type="submit">Add staff</button></div>
       </form></div>
     <div class="card"><h3>Record salary payment</h3>
       <form method="post" action="/os/staff/pay" class="grid">
-        <div><label>Staff</label><select name="staff_id">${raw(activeStaff.map((s) => `<option value="${s.id}">${esc(String(s.name))}</option>`).join(""))}</select></div>
+        <div><label>Staff</label><select name="staff_id">${raw(staff.map((s) => `<option value="${s.id}">${esc(String(s.name))}</option>`).join(""))}</select></div>
         <div><label>Month</label><input type="month" name="pay_month" value="${month}"></div>
         <div><label>Amount</label><input type="number" step="100" name="amount" required></div>
         <div><label>Paid on</label><input type="date" name="paid_on" value="${today()}"></div>
@@ -113,17 +117,19 @@ async function compliancePage(): Promise<string> {
 // ── Golden Pass operations ─────────────────────────────────────────
 async function passAdminPage(msg = ""): Promise<string> {
   const td = today();
-  const subs = await all(
-    `SELECT s.*, u.name uname, u.email, u.phone, p.name plan_name, p.period, p.price
-     FROM subscriptions s JOIN users u ON u.id = s.user_id JOIN pass_plans p ON p.id = s.plan_id
-     ORDER BY s.status = 'active' DESC, s.id DESC`,
-  );
+  const [subs, deliveries] = await Promise.all([
+    all(
+      `SELECT s.*, u.name uname, u.email, u.phone, p.name plan_name, p.period, p.price
+       FROM subscriptions s JOIN users u ON u.id = s.user_id JOIN pass_plans p ON p.id = s.plan_id
+       ORDER BY s.status = 'active' DESC, s.id DESC`,
+    ),
+    all(
+      `SELECT d.*, u.name uname FROM pass_deliveries d
+       JOIN subscriptions s ON s.id = d.subscription_id JOIN users u ON u.id = s.user_id WHERE d.delivery_date = ?`,
+      td,
+    ),
+  ]);
   const active = subs.filter((s) => s.status === "active" && String(s.end_date) >= td);
-  const deliveries = await all(
-    `SELECT d.*, u.name uname FROM pass_deliveries d
-     JOIN subscriptions s ON s.id = d.subscription_id JOIN users u ON u.id = s.user_id WHERE d.delivery_date = ?`,
-    td,
-  );
   const delivered = new Map(deliveries.map((d) => [Number(d.subscription_id), d]));
 
   const todayRows = active
@@ -185,7 +191,10 @@ async function passAdminPage(msg = ""): Promise<string> {
 
 // ── CCTV ────────────────────────────────────────────────────────────
 async function camerasPage(): Promise<string> {
-  const cams = await all("SELECT c.*, s.name store FROM cameras c JOIN stores s ON s.id = c.store_id WHERE c.active = 1 ORDER BY c.store_id, c.id");
+  const [cams, storeOptionsHtml] = await Promise.all([
+    all("SELECT c.*, s.name store FROM cameras c JOIN stores s ON s.id = c.store_id WHERE c.active = 1 ORDER BY c.store_id, c.id"),
+    storeOptions(),
+  ]);
   const grid = cams
     .map((c) => h`<div class="card"><h3>${c.name} <span class="muted">· ${c.store}</span></h3>
       <iframe src="${c.stream_url}" title="${c.name}" style="width:100%;aspect-ratio:16/9;border:0;border-radius:10px;background:#000" allow="autoplay"></iframe>
@@ -195,7 +204,7 @@ async function camerasPage(): Promise<string> {
   ${raw(cams.length ? `<div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">${grid}</div>` : "")}
   <div class="card" style="max-width:640px"><h3>Add camera</h3>
   <form method="post" action="/os/cameras/add" class="grid">
-    <div><label>Store</label><select name="store_id">${raw(await storeOptions())}</select></div>
+    <div><label>Store</label><select name="store_id">${raw(storeOptionsHtml)}</select></div>
     <div><label>Camera name</label><input name="name" required placeholder="Counter cam"></div>
     <div class="full"><label>Stream URL</label><input name="stream_url" required placeholder="http://192.168.1.50:1984/stream.html?src=counter"></div>
     <div class="full"><label>Notes</label><input name="notes" placeholder="IP 192.168.1.64, channel 1"></div>

@@ -37,23 +37,28 @@ ${error ? `<div class="err">${esc(error)}</div>` : ""}
 async function dashboard(userId: number): Promise<string> {
   const td = today();
   const month = thisMonth();
-  const sales = (await get("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", td))!;
-  const monthSales = (await get("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", month + "-01"))!;
-  const monthExp = (await get("SELECT COALESCE(SUM(amount),0) s FROM expenses WHERE spend_date >= ?", month + "-01"))!;
-  const lowStock = await all(
-    `SELECT i.name, i.par_level, i.unit, se.closing FROM inventory_items i
-     JOIN (SELECT DISTINCT ON (item_id) item_id, closing FROM stock_entries ORDER BY item_id, entry_date DESC) se ON se.item_id = i.id
-     WHERE i.active = 1 AND se.closing < i.par_level ORDER BY (i.par_level - se.closing) DESC LIMIT 8`,
-  );
-  const dueSoon = await all(
-    `SELECT name, next_due FROM compliance_items WHERE active = 1 AND next_due IS NOT NULL AND next_due <= (CURRENT_DATE + 15)::text ORDER BY next_due LIMIT 6`,
-  );
-  const checkedToday = (await all("SELECT DISTINCT checklist_id FROM checklist_runs WHERE run_date = ?", td)).length;
-  const activeSubs = (await get("SELECT COUNT(*) c FROM subscriptions WHERE status = 'active' AND end_date >= ?", td))!;
-  const last14 = (await all(
-    `SELECT substr(ordered_at, 1, 10) d, SUM(amount) s FROM orders
-     WHERE ordered_at >= (CURRENT_DATE - 13)::text GROUP BY d ORDER BY d`,
-  )).map((r) => ({ label: String(r.d).slice(5), value: Number(r.s) }));
+  const [salesRow, monthSalesRow, monthExpRow, lowStock, dueSoon, checkedTodayRows, activeSubsRow, last14Rows] = await Promise.all([
+    get("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", td),
+    get("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE ordered_at >= ?", month + "-01"),
+    get("SELECT COALESCE(SUM(amount),0) s FROM expenses WHERE spend_date >= ?", month + "-01"),
+    all(
+      `SELECT i.name, i.par_level, i.unit, se.closing FROM inventory_items i
+       JOIN (SELECT DISTINCT ON (item_id) item_id, closing FROM stock_entries ORDER BY item_id, entry_date DESC) se ON se.item_id = i.id
+       WHERE i.active = 1 AND se.closing < i.par_level ORDER BY (i.par_level - se.closing) DESC LIMIT 8`,
+    ),
+    all(
+      `SELECT name, next_due FROM compliance_items WHERE active = 1 AND next_due IS NOT NULL AND next_due <= (CURRENT_DATE + 15)::text ORDER BY next_due LIMIT 6`,
+    ),
+    all("SELECT DISTINCT checklist_id FROM checklist_runs WHERE run_date = ?", td),
+    get("SELECT COUNT(*) c FROM subscriptions WHERE status = 'active' AND end_date >= ?", td),
+    all(
+      `SELECT substr(ordered_at, 1, 10) d, SUM(amount) s FROM orders
+       WHERE ordered_at >= (CURRENT_DATE - 13)::text GROUP BY d ORDER BY d`,
+    ),
+  ]);
+  const sales = salesRow!, monthSales = monthSalesRow!, monthExp = monthExpRow!, activeSubs = activeSubsRow!;
+  const checkedToday = checkedTodayRows.length;
+  const last14 = last14Rows.map((r) => ({ label: String(r.d).slice(5), value: Number(r.s) }));
   const aov = Number(sales.c) ? Number(sales.s) / Number(sales.c) : 0;
 
   return h`
@@ -178,25 +183,25 @@ export const osCoreRoutes: Route[] = [
       storeId, file.filename, rows.length - 1, user.id,
     );
     const importId = Number(importRow!.id);
-    let added = 0, skipped = 0;
-    for (let i = 1; i < rows.length; i++) {
-      const r = rows[i];
-      const extId = cId !== -1 ? r[cId]?.trim() : `row${i}`;
-      const date = cDate !== -1 ? normaliseDate(r[cDate]) : today();
-      const time = cTime !== -1 ? (r[cTime] ?? "").trim() : "";
-      const orderedAt = time ? `${date} ${time.slice(0, 5)}` : date;
-      const amount = Number(String(r[cAmount] ?? "").replace(/[^0-9.-]/g, "")) || 0;
-      try {
-        await run(
+    const results = await Promise.allSettled(
+      rows.slice(1).map((r, idx) => {
+        const i = idx + 1;
+        const extId = cId !== -1 ? r[cId]?.trim() : `row${i}`;
+        const date = cDate !== -1 ? normaliseDate(r[cDate]) : today();
+        const time = cTime !== -1 ? (r[cTime] ?? "").trim() : "";
+        const orderedAt = time ? `${date} ${time.slice(0, 5)}` : date;
+        const amount = Number(String(r[cAmount] ?? "").replace(/[^0-9.-]/g, "")) || 0;
+        return run(
           "INSERT INTO orders (store_id, ext_id, ordered_at, items_text, addons_text, amount, payment_mode, import_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           storeId, extId || `row${i}`, orderedAt,
           cItems !== -1 ? (r[cItems] ?? "").trim() : "",
           cAddons !== -1 ? (r[cAddons] ?? "").trim() : "",
           amount, cPay !== -1 ? (r[cPay] ?? "").trim() : "", importId,
         );
-        added++;
-      } catch { skipped++; }
-    }
+      }),
+    );
+    const added = results.filter((r) => r.status === "fulfilled").length;
+    const skipped = results.length - added;
     await audit(user.id, "orders.import", "orders", `${file.filename}: +${added}, dup ${skipped}`);
     redirect(res, "/os/orders?msg=" + encodeURIComponent(`Imported ${added} orders${skipped ? `, skipped ${skipped} duplicates` : ""} from ${file.filename}.`));
   }],
